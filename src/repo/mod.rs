@@ -11,10 +11,10 @@ mod diff;
 mod git;
 mod jj;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
-use rayon::prelude::*;
 
 use crate::error::{Error, Result};
 use crate::model::{CommitMeta, Contributor, DiffStat};
@@ -48,27 +48,43 @@ pub struct Commits {
     pub reached_shallow_boundary: bool,
 }
 
-/// A commit as the walk reads it: its metadata, its Reviewers (empty unless requested), how to
+/// A commit as the walk reads it: its IDs, metadata, Reviewers (empty unless requested), how to
 /// get its numstat, and whether it is at the shallow boundary.
 struct WalkedCommit {
+    id: gix::ObjectId,
+    tree: gix::ObjectId,
     meta: CommitMeta,
     reviewers: Vec<Contributor>,
-    numstat: Numstat,
+    numstat: WalkedNumstat,
     at_shallow_boundary: bool,
 }
 
-/// How to obtain a commit's numstat, decided once when the walk reads the commit.
+/// How commit reading plans a commit's numstat before walked parent tree IDs are resolved.
 #[derive(Clone, Copy)]
-enum Numstat {
-    /// gix diffs the tree of commit `id` against the tree of commit `base`. Without a `base`, it
-    /// diffs against the empty tree: for a root commit, and for a commit at the shallow boundary,
-    /// whose parents are missing from the object database.
+enum WalkedNumstat {
+    /// Diff `tree` against the tree of commit `base`, or against the empty tree without a `base`.
+    /// `id` is kept only so errors name the offending commit.
     Diff {
         id: gix::ObjectId,
+        tree: gix::ObjectId,
         base: Option<gix::ObjectId>,
     },
     /// The numstat is already known. A merge contributes nothing, matching `git log --numstat`, and
     /// jj computes the numstat where a conflict makes the git trees meaningless.
+    Known(DiffStat),
+}
+
+/// How a diff worker obtains a commit's numstat once parent tree IDs are resolved.
+#[derive(Clone, Copy)]
+enum Numstat {
+    /// Diff `tree` against `base_tree`, or against the empty tree without a `base_tree`: for a root
+    /// commit, and for a commit at the shallow boundary, whose parents are missing from the object
+    /// database. `id` is kept only so errors name the offending commit.
+    Diff {
+        id: gix::ObjectId,
+        tree: gix::ObjectId,
+        base_tree: Option<gix::ObjectId>,
+    },
     Known(DiffStat),
 }
 
@@ -153,37 +169,45 @@ impl Repo {
     ) -> Result<Commits> {
         // The walk's repository and its object cache drop here, before each diff worker opens its
         // own.
-        let (cache, kept, reviewers, reached_shallow_boundary) = {
+        let (cache, options, kept_meta, kept_numstats, reviewers, reached_shallow_boundary) = {
             let mut repo = self.repo.to_thread_local();
             // The metadata read then reuses the commits that the traversal already decoded.
             repo.object_cache_size_if_unset(OBJECT_CACHE_BYTES);
             let selected = self.revisions.select(&repo, range)?;
-            // A bad index or `.gitattributes` should fail before the walk, which can take minutes,
-            // but after a bad range, which is the likelier mistake. Each diff worker clones the
-            // cache.
+            // A bad index, `.gitattributes`, or rename config should fail before the walk, which
+            // can take minutes, but after a bad range, which is the likelier mistake. Each diff
+            // worker clones the cache and options.
             let cache = self.revisions.diff_cache(&repo)?;
+            let options = diff::options(&repo)?;
             let mut reviewers = reviews.then(Vec::new);
-            let mut kept = Vec::new();
+            let mut kept_meta = Vec::new();
+            let mut kept_pending = Vec::new();
+            let mut tree_ids = HashMap::new();
             let mut reached_shallow_boundary = false;
             for commit in commits::read(&repo, selected, reviews) {
                 let commit = commit?;
+                tree_ids.insert(commit.id, commit.tree);
                 reached_shallow_boundary |= commit.at_shallow_boundary;
                 if let Some(all) = &mut reviewers {
                     all.push(commit.reviewers);
                 }
                 if keep(&commit.meta) {
-                    kept.push((commit.meta, commit.numstat));
+                    kept_meta.push(commit.meta);
+                    kept_pending.push(commit.numstat);
                 }
             }
-            (cache, kept, reviewers, reached_shallow_boundary)
-        };
-        let kept = kept
-            .into_par_iter()
-            .map_init(
-                || diff::Worker::new(self.repo.to_thread_local(), &cache),
-                |worker, (meta, numstat)| Ok((meta, worker.numstat(numstat)?)),
+            let kept_numstats = commits::resolve_base_trees(&repo, kept_pending, &mut tree_ids)?;
+            (
+                cache,
+                options,
+                kept_meta,
+                kept_numstats,
+                reviewers,
+                reached_shallow_boundary,
             )
-            .collect::<Result<_>>()?;
+        };
+        let stats = diff::compute_all(&self.repo, &cache, &options, &kept_numstats)?;
+        let kept = kept_meta.into_iter().zip(stats).collect();
         Ok(Commits {
             kept,
             reviewers,

@@ -1,8 +1,21 @@
 //! Commit reading: what the walk learns about each selected commit, from either adapter.
 
-use super::{Numstat, Selected, WalkedCommit};
+use std::collections::HashMap;
+
+use gix::objs::FindExt as _;
+
+use super::{Numstat, Selected, WalkedCommit, WalkedNumstat, diff};
 use crate::error::{Error, Result, Source};
 use crate::model::{CommitMeta, Contributor, DiffStat};
+
+/// Reusable state for decoding commits in walk order without allocating a raw-object buffer per
+/// commit.
+struct Reader<'r> {
+    repo: &'r gix::Repository,
+    mailmap: gix::mailmap::Snapshot,
+    shallow: Option<gix::shallow::Commits>,
+    buf: Vec<u8>,
+}
 
 /// Read each commit in `commits`, in order. Each comes with its numstat when that is already known.
 /// Reviewers are parsed only with `need_reviewers`.
@@ -11,70 +24,126 @@ pub(super) fn read<'r>(
     commits: Selected<'r>,
     need_reviewers: bool,
 ) -> impl Iterator<Item = Result<WalkedCommit>> + 'r {
-    let mailmap = repo.open_mailmap();
-    // An unreadable shallow file degrades to "not shallow", so a boundary commit then surfaces its
-    // missing parent as a read error when its numstat is computed.
-    let shallow = repo.shallow_commits().ok().flatten();
+    let mut reader = Reader {
+        repo,
+        mailmap: repo.open_mailmap(),
+        // An unreadable shallow file degrades to "not shallow", so a boundary commit then surfaces
+        // its missing parent as a read error when its numstat is computed.
+        shallow: repo.shallow_commits().ok().flatten(),
+        buf: Vec::new(),
+    };
     commits.map(move |item| {
         let (id, known) = item?;
-        read_commit(repo, &mailmap, shallow.as_ref(), id, known, need_reviewers).map_err(|source| {
-            Error::ReadCommit {
+        reader
+            .read_commit(id, known, need_reviewers)
+            .map_err(|source| Error::ReadCommit {
                 id: id.to_string(),
                 source,
-            }
-        })
+            })
     })
 }
 
-/// Read commit `id`, deciding its numstat from `known`, the one its adapter gave, if any.
-fn read_commit(
+/// Resolve each planned `base` commit ID to its tree ID using `tree_ids` from the walk, falling
+/// back to an object lookup only when a parent lies outside the walked Revision range.
+pub(super) fn resolve_base_trees(
     repo: &gix::Repository,
-    mailmap: &gix::mailmap::Snapshot,
-    shallow: Option<&gix::shallow::Commits>,
-    id: gix::ObjectId,
-    known: Option<DiffStat>,
-    need_reviewers: bool,
-) -> std::result::Result<WalkedCommit, Source> {
-    // Decode the header once; the author, committer, parents, and message accessors on
-    // `gix::Commit` would each rescan the raw bytes.
-    let commit = repo.find_commit(id)?;
-    let commit = commit.decode()?;
-    let is_boundary = shallow.is_some_and(|s| s.binary_search(&id).is_ok());
-    // A merge adds nothing, as `git log --numstat` reports it. At the shallow boundary, git grafts
-    // a merge as parentless, and jj gives it its virtual root commit as its only parent. So neither
-    // sees a merge there, and it diffs its whole tree like any other boundary commit. A numstat
-    // from jj wins over that rule: jj diffs against the root, which is the same whole-tree diff,
-    // and only jj sees past a conflict's `.jjconflict-*` trees.
-    let is_merge = commit.parents.len() > 1;
-    let numstat = if is_merge && !is_boundary {
-        Numstat::Known(DiffStat::default())
-    } else if let Some(diff) = known {
-        Numstat::Known(diff)
-    } else {
-        let base = if is_boundary {
-            None
-        } else {
-            commit.parents().next()
+    pending: Vec<WalkedNumstat>,
+    tree_ids: &mut HashMap<gix::ObjectId, gix::ObjectId>,
+) -> Result<Vec<Numstat>> {
+    let mut commit_buf = Vec::new();
+    let mut resolved = Vec::with_capacity(pending.len());
+    for item in pending {
+        let numstat = match item {
+            WalkedNumstat::Known(stat) => Numstat::Known(stat),
+            WalkedNumstat::Diff { id, tree, base } => {
+                let base_tree = match base {
+                    None => None,
+                    Some(parent) => Some(if let Some(&parent_tree) = tree_ids.get(&parent) {
+                        parent_tree
+                    } else {
+                        let parent_tree = repo
+                            .objects
+                            .find_commit(&parent, &mut commit_buf)
+                            .map(|commit| commit.tree())
+                            .map_err(|source| {
+                                diff::in_partial_clone(
+                                    repo,
+                                    Error::ReadCommit {
+                                        id: id.to_string(),
+                                        source: source.into(),
+                                    },
+                                )
+                            })?;
+                        tree_ids.insert(parent, parent_tree);
+                        parent_tree
+                    }),
+                };
+                Numstat::Diff {
+                    id,
+                    tree,
+                    base_tree,
+                }
+            }
         };
-        Numstat::Diff { id, base }
-    };
-    let author = mailmap.resolve(commit.author()?);
-    Ok(WalkedCommit {
-        meta: CommitMeta {
-            author: Contributor {
-                name: author.name.to_string(),
-                email: author.email.to_string(),
-            },
-            time_seconds: commit.committer()?.seconds(),
-        },
-        reviewers: if need_reviewers {
-            parse_reviewers(&commit, mailmap)
+        resolved.push(numstat);
+    }
+    Ok(resolved)
+}
+
+impl Reader<'_> {
+    /// Read commit `id`, deciding its numstat from `known`, the one its adapter gave, if any.
+    fn read_commit(
+        &mut self,
+        id: gix::ObjectId,
+        known: Option<DiffStat>,
+        need_reviewers: bool,
+    ) -> std::result::Result<WalkedCommit, Source> {
+        // Decode the header once into a reusable buffer; individual accessors on `gix::Commit`
+        // would each rescan the raw bytes.
+        let commit = self.repo.objects.find_commit(&id, &mut self.buf)?;
+        let tree = commit.tree();
+        let is_boundary = self
+            .shallow
+            .as_ref()
+            .is_some_and(|s| s.binary_search(&id).is_ok());
+        // A merge adds nothing, as `git log --numstat` reports it. At the shallow boundary, git
+        // grafts a merge as parentless, and jj gives it its virtual root commit as its only parent.
+        // So neither sees a merge there, and it diffs its whole tree like any other boundary
+        // commit. A numstat from jj wins over that rule: jj diffs against the root, which is the
+        // same whole-tree diff, and only jj sees past a conflict's `.jjconflict-*` trees.
+        let is_merge = commit.parents.len() > 1;
+        let numstat = if is_merge && !is_boundary {
+            WalkedNumstat::Known(DiffStat::default())
+        } else if let Some(diff) = known {
+            WalkedNumstat::Known(diff)
         } else {
-            Vec::new()
-        },
-        numstat,
-        at_shallow_boundary: is_boundary,
-    })
+            let base = if is_boundary {
+                None
+            } else {
+                commit.parents().next()
+            };
+            WalkedNumstat::Diff { id, tree, base }
+        };
+        let author = self.mailmap.resolve(commit.author()?);
+        Ok(WalkedCommit {
+            id,
+            tree,
+            meta: CommitMeta {
+                author: Contributor {
+                    name: author.name.to_string(),
+                    email: author.email.to_string(),
+                },
+                time_seconds: commit.committer()?.seconds(),
+            },
+            reviewers: if need_reviewers {
+                parse_reviewers(&commit, &self.mailmap)
+            } else {
+                Vec::new()
+            },
+            numstat,
+            at_shallow_boundary: is_boundary,
+        })
+    }
 }
 
 /// Trailer tokens that name a Reviewer, compared without regard to ASCII case as git compares them.

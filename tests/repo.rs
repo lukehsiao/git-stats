@@ -499,6 +499,82 @@ fn a_missing_file_fails_naming_the_commit_and_path() {
     );
 }
 
+/// The empty tree is well known to git even when its loose object is absent from the object store.
+#[test]
+fn empty_tree_commits_diff_when_empty_tree_is_absent_from_odb() {
+    let mut b = RepoBuilder::new();
+    let empty_root = b.commit(ada());
+    let added = b.commit(ada().parent(empty_root).file("a.txt", "one\n"));
+    let cleared = b.commit(ada().parent(added));
+    // Keep a non-empty HEAD tree for `.gitattributes` setup while removing the loose empty tree
+    // object referenced by both `empty_root` and `cleared`.
+    b.commit(ada().parent(cleared).file("b.txt", "two\n"));
+    b.remove_tree(empty_root);
+    let (_dir, repo) = b.open();
+
+    let diffs: Vec<DiffStat> = read(&repo, Some("HEAD"))
+        .into_iter()
+        .map(|(_, diff)| diff)
+        .collect();
+    let want = [
+        DiffStat {
+            insertions: 1,
+            deletions: 0,
+            files: 1,
+        },
+        DiffStat {
+            insertions: 0,
+            deletions: 1,
+            files: 1,
+        },
+        DiffStat {
+            insertions: 1,
+            deletions: 0,
+            files: 1,
+        },
+        DiffStat::default(),
+    ];
+    assert_eq!(diffs, want);
+}
+
+/// Multi-chunk parallel diffing preserves walk order and exact per-commit numstats across histories
+/// larger than a single worker chunk.
+#[test]
+fn multi_chunk_history_preserves_walk_order_and_numstats() {
+    let mut b = RepoBuilder::new();
+    let count = 150usize;
+    let mut parent = None;
+    let mut expected_newest_first = Vec::with_capacity(count);
+    for i in 0..count {
+        let lines = (i % 5) + 1;
+        let content = "line\n".repeat(lines);
+        let mut commit = ada().file("f.txt", content);
+        if let Some(p) = parent {
+            commit = commit.parent(p);
+        }
+        parent = Some(b.commit(commit));
+        let prev_lines = if i == 0 { 0 } else { ((i - 1) % 5) + 1 };
+        let (insertions, deletions) = if lines > prev_lines {
+            ((lines - prev_lines) as u64, 0)
+        } else {
+            (0, (prev_lines - lines) as u64)
+        };
+        expected_newest_first.push(DiffStat {
+            insertions,
+            deletions,
+            files: 1,
+        });
+    }
+    expected_newest_first.reverse();
+    let (_dir, repo) = b.open();
+
+    let diffs: Vec<DiffStat> = read(&repo, Some("HEAD"))
+        .into_iter()
+        .map(|(_, diff)| diff)
+        .collect();
+    assert_eq!(diffs, expected_newest_first);
+}
+
 /// A commit whose tree the repository lacks fails the read, naming that commit rather than only
 /// the missing object.
 #[test]
@@ -555,6 +631,100 @@ fn a_partial_clone_names_itself_when_objects_are_missing() {
     );
 }
 
+/// An exact text-file rename shares the same non-null blob ID on both sides, so it counts as one
+/// changed file with zero line changes without reading the blob from the object store.
+#[test]
+fn exact_text_file_renames_count_as_one_unchanged_file_without_reading_blobs() {
+    let mut b = RepoBuilder::new();
+    b.config("diff.renames", "true");
+    let base = b.commit(ada().file("a.txt", "one\ntwo\n"));
+    b.commit(ada().parent(base).file("b.txt", "one\ntwo\n"));
+    let (_dir, repo) = b.open();
+
+    let rename = read(&repo, Some("HEAD~1..HEAD"));
+    assert_eq!(
+        sum(&rename),
+        (
+            1,
+            DiffStat {
+                insertions: 0,
+                deletions: 0,
+                files: 1,
+            }
+        ),
+        "{rename:#?}"
+    );
+
+    // A missing blob with identical non-null IDs on both sides must not be read from disk.
+    let mut b = RepoBuilder::new();
+    b.config("diff.renames", "true");
+    let base = b.commit(ada().file_id("a.txt", missing_blob()));
+    b.commit(ada().parent(base).file_id("b.txt", missing_blob()));
+    let (_dir, repo) = b.open();
+
+    let rename = read(&repo, Some("HEAD~1..HEAD"));
+    assert_eq!(
+        sum(&rename),
+        (
+            1,
+            DiffStat {
+                insertions: 0,
+                deletions: 0,
+                files: 1,
+            }
+        ),
+        "{rename:#?}"
+    );
+}
+
+/// A mode-only change shares the same non-null blob ID on both sides, so it counts as one changed
+/// file with zero line changes without reading the blob from the object store.
+#[test]
+fn mode_only_changes_count_as_one_unchanged_file_without_reading_blobs() {
+    let mut b = RepoBuilder::new();
+    let base = b.commit(ada().file("run.sh", "#!/bin/sh\necho hi\n"));
+    b.commit(
+        ada()
+            .parent(base)
+            .executable("run.sh", "#!/bin/sh\necho hi\n"),
+    );
+    let (_dir, repo) = b.open();
+
+    let chmod = read(&repo, Some("HEAD~1..HEAD"));
+    assert_eq!(
+        sum(&chmod),
+        (
+            1,
+            DiffStat {
+                insertions: 0,
+                deletions: 0,
+                files: 1,
+            }
+        ),
+        "{chmod:#?}"
+    );
+
+    // A missing blob with identical non-null IDs across a mode change must not be read from disk.
+    let mut b = RepoBuilder::new();
+    let base = b.commit(ada().file_id("run.sh", missing_blob()));
+    b.commit(ada().parent(base).executable_id("run.sh", missing_blob()));
+    let (_dir, repo) = b.open();
+
+    let chmod = read(&repo, Some("HEAD~1..HEAD"));
+    assert_eq!(
+        sum(&chmod),
+        (
+            1,
+            DiffStat {
+                insertions: 0,
+                deletions: 0,
+                files: 1,
+            }
+        ),
+        "{chmod:#?}"
+    );
+}
+
 /// A tree entry with a null object ID is corrupt, and git fails to read it. gix would read it as an
 /// empty file, so without a check it would count as an empty file or panic.
 #[test]
@@ -571,6 +741,21 @@ fn a_null_object_id_fails_like_git() {
     let (_dir, repo) = b.open();
 
     let err = repo.read(Some("HEAD"), |_| true, false).unwrap_err();
+    assert!(
+        matches!(&err, git_stats::Error::ReadBlob { path, .. } if path == "z.txt"),
+        "{err:?}"
+    );
+
+    // Identical null IDs across a mode change must still fail rather than taking the identical-OID
+    // fast path.
+    let mut b = RepoBuilder::new();
+    let base = b.commit(ada().file_id("z.txt", null));
+    b.commit(ada().parent(base).executable_id("z.txt", null));
+    let (_dir, repo) = b.open();
+
+    let err = repo
+        .read(Some("HEAD~1..HEAD"), |_| true, false)
+        .unwrap_err();
     assert!(
         matches!(&err, git_stats::Error::ReadBlob { path, .. } if path == "z.txt"),
         "{err:?}"

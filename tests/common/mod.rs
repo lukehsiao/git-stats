@@ -131,6 +131,7 @@ pub struct Commit {
 
 enum Entry {
     Blob(Vec<u8>),
+    BlobExecutable(Vec<u8>),
     /// An entry of this kind that points at this object, which need not exist.
     Object(EntryKind, ObjectId),
 }
@@ -184,6 +185,13 @@ impl Commit {
         self
     }
 
+    #[must_use]
+    pub fn executable(mut self, path: &str, contents: impl AsRef<[u8]>) -> Self {
+        let blob = Entry::BlobExecutable(contents.as_ref().to_vec());
+        self.entries.push((path.to_string(), blob));
+        self
+    }
+
     /// Add a submodule entry that points at `commit`, which need not exist.
     #[must_use]
     pub fn gitlink(mut self, path: &str, commit: ObjectId) -> Self {
@@ -196,6 +204,14 @@ impl Commit {
     #[must_use]
     pub fn file_id(mut self, path: &str, blob: ObjectId) -> Self {
         let entry = Entry::Object(EntryKind::Blob, blob);
+        self.entries.push((path.to_string(), entry));
+        self
+    }
+
+    /// Add an executable file entry that points at `blob`, which need not exist.
+    #[must_use]
+    pub fn executable_id(mut self, path: &str, blob: ObjectId) -> Self {
+        let entry = Entry::Object(EntryKind::BlobExecutable, blob);
         self.entries.push((path.to_string(), entry));
         self
     }
@@ -260,6 +276,10 @@ impl RepoBuilder {
             let (kind, oid) = match entry {
                 Entry::Blob(bytes) => (
                     EntryKind::Blob,
+                    self.repo.write_blob(bytes).unwrap().detach(),
+                ),
+                Entry::BlobExecutable(bytes) => (
+                    EntryKind::BlobExecutable,
                     self.repo.write_blob(bytes).unwrap().detach(),
                 ),
                 Entry::Object(kind, id) => (kind, id),
