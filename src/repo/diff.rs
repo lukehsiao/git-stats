@@ -10,7 +10,7 @@ use gix::diff::tree_with_rewrites::ChangeRef;
 use gix::object::tree::EntryKind;
 use gix::objs::FindExt as _;
 
-use super::{DiffJob, OBJECT_CACHE_BYTES};
+use super::{DiffJob, WORKER_OBJECT_CACHE_BYTES, WORKER_PACK_CACHE_BYTES, configure_worker_caches};
 use crate::error::{Error, Result, Source};
 use crate::model::{Counts, DiffStat};
 
@@ -121,7 +121,11 @@ impl Worker {
         cache: &gix::diff::blob::Platform,
         options: &gix::diff::tree_with_rewrites::Options,
     ) -> Self {
-        repo.object_cache_size_if_unset(OBJECT_CACHE_BYTES);
+        configure_worker_caches(
+            &mut repo,
+            WORKER_OBJECT_CACHE_BYTES,
+            WORKER_PACK_CACHE_BYTES,
+        );
         let mut count_cache = cache.clone();
         // numstat counts lines with the internal diff, whatever diff driver the attributes name.
         count_cache

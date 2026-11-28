@@ -18,10 +18,47 @@ use clap::ValueEnum;
 use crate::error::{Error, Result};
 use crate::model::{DateWindow, DiffStat, ReviewsAccumulator, StatsAccumulator};
 
-/// The object cache each thread-local repository gets, so the trees and blobs a commit's walk and
-/// diff read repeatedly come from memory instead of the pack. 8 MiB comfortably holds a commit's
-/// trees.
-const OBJECT_CACHE_BYTES: usize = 8 * 1024 * 1024;
+/// Object cache size for the single walk thread, dropped before parallel workers start. 8 MiB
+/// keeps commits decoded by `rev_walk` warm for sequential Phase 1 reading.
+const WALK_OBJECT_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Per-worker object cache size for diff threads. 256 KiB holds adjacent commits' shared trees.
+/// Larger caches retain multi-megabyte blobs whose evicted buffers stay oversized in gix's
+/// length-weighted LRU free list across long-lived workers.
+const WORKER_OBJECT_CACHE_BYTES: usize = 256 * 1024;
+
+/// Per-worker pack delta-base cache size for parallel workers. Replaces gix's default 96 MiB
+/// `StaticLinkedList<64>` with an O(1) memory-capped hashmap. 4 MiB keeps pack delta chains fast
+/// while bounding peak memory across long-lived worker threads.
+const WORKER_PACK_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Configure bounded object and pack caches on a long-lived worker repository. Explicit git
+/// configuration (`core.deltaBaseCacheLimit`, `gitoxide.core.defaultPackCacheMemoryLimit`, or
+/// `gitoxide.objects.cacheLimit`) takes precedence.
+pub(super) fn configure_worker_caches(
+    repo: &mut gix::Repository,
+    object_cache_bytes: usize,
+    pack_cache_bytes: usize,
+) {
+    if object_cache_bytes > 0 {
+        repo.object_cache_size_if_unset(object_cache_bytes);
+    }
+    if pack_cache_bytes == 0 {
+        return;
+    }
+    let config = repo.config_snapshot();
+    let pack_cache_configured = config.integer("core.deltaBaseCacheLimit").is_some()
+        || config
+            .integer("gitoxide.core.defaultPackCacheMemoryLimit")
+            .is_some();
+    if !pack_cache_configured {
+        repo.objects.set_pack_cache(move || {
+            Box::new(gix::odb::pack::cache::lru::MemoryCappedHashmap::new(
+                pack_cache_bytes,
+            ))
+        });
+    }
+}
 
 /// Which version control system reads the repository and interprets the revision range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -178,7 +215,7 @@ impl Repo {
             let prefilter_by_date =
                 !query.dates.is_unbounded() && !query.reviews && shallow.is_none();
             // The sequential path reuses the commits that `rev_walk` already decoded.
-            repo.object_cache_size_if_unset(OBJECT_CACHE_BYTES);
+            repo.object_cache_size_if_unset(WALK_OBJECT_CACHE_BYTES);
             let selected =
                 self.revisions
                     .select(&repo, query.range, query.dates, prefilter_by_date)?;
@@ -295,8 +332,43 @@ fn find_jj_workspace(path: &Path) -> Option<PathBuf> {
 mod tests {
     use hegel::generators;
 
-    use super::{Revisions, Vcs, discover};
+    use super::{
+        Revisions, Vcs, WORKER_OBJECT_CACHE_BYTES, WORKER_PACK_CACHE_BYTES,
+        configure_worker_caches, discover,
+    };
     use crate::error::Error;
+
+    /// Worker cache configuration enables bounded object and pack caches by default and respects
+    /// explicit `core.deltaBaseCacheLimit` git configuration.
+    #[test]
+    fn worker_caches_respect_explicit_git_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut repo = gix::init_bare(dir.path()).unwrap();
+        assert!(!repo.objects.has_object_cache());
+        configure_worker_caches(
+            &mut repo,
+            WORKER_OBJECT_CACHE_BYTES,
+            WORKER_PACK_CACHE_BYTES,
+        );
+        assert!(repo.objects.has_object_cache());
+        assert!(repo.objects.has_pack_cache());
+
+        // Setting `core.deltaBaseCacheLimit = 0` disables the pack cache in gix; worker setup
+        // must not re-enable it.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join("config"))
+            .and_then(|mut f| {
+                use std::io::Write as _;
+                writeln!(f, "[core]\n\tdeltaBaseCacheLimit = 0")
+            })
+            .unwrap();
+        let mut repo = gix::open_opts(dir.path(), gix::open::Options::isolated()).unwrap();
+        assert!(!repo.objects.has_pack_cache());
+        configure_worker_caches(&mut repo, 0, WORKER_PACK_CACHE_BYTES);
+        assert!(!repo.objects.has_object_cache());
+        assert!(!repo.objects.has_pack_cache());
+    }
 
     /// Every `--vcs` choice, with and without `GIT_DIR`, across a colocated workspace, a nested
     /// git directory, a nested `.git` file, and a plain `.jj` file. `GIT_DIR` steers only `auto`,
