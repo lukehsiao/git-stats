@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use gix::bstr::{BStr, ByteSlice as _};
 use gix::objs::FindExt as _;
 
-use super::{DiffJob, OBJECT_CACHE_BYTES, Query, diff};
+use super::{DiffJob, Query, WORKER_PACK_CACHE_BYTES, configure_worker_caches, diff};
 use crate::error::{Error, Result, Source};
 use crate::model::{Contributor, Counts, DiffStat, ReviewsAccumulator};
 
@@ -196,7 +196,9 @@ pub(super) fn read_parallel(
             let end = (start + chunk_size).min(items.len());
             let local = local_repo.get_or_insert_with(|| {
                 let mut r = repo.to_thread_local();
-                r.object_cache_size_if_unset(OBJECT_CACHE_BYTES);
+                // Each commit is decoded once in Phase 1, so skip the object cache and cap the
+                // pack delta cache.
+                configure_worker_caches(&mut r, 0, WORKER_PACK_CACHE_BYTES);
                 r
             });
             let acc = out.get_or_insert_with(|| ThreadResult {
