@@ -175,10 +175,12 @@ fn display_net(n: i64) -> String {
 mod tests {
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
-    use super::*;
-    use crate::logic::table::stats_table;
-    use crate::model::{CommitMeta, Contributor, DiffStat};
     use hegel::generators;
+    use unicode_width::UnicodeWidthStr;
+
+    use super::report;
+    use crate::logic::table::{Column, Report, Review, StatsTable, stats_table};
+    use crate::model::{CommitMeta, Contributor, DiffStat};
 
     /// Turn yansi's styling on or off until the guard drops. The switch is global, and `cargo
     /// test` runs tests on parallel threads, so each test holds this lock while it renders.
@@ -191,6 +193,22 @@ mod tests {
             yansi::disable();
         }
         guard
+    }
+
+    fn stats_report(stats: StatsTable) -> Report {
+        Report {
+            stats: Some(stats),
+            reviews: Vec::new(),
+            reached_shallow_boundary: false,
+        }
+    }
+
+    fn reviews_report(reviews: Vec<Review>) -> Report {
+        Report {
+            stats: None,
+            reviews,
+            reached_shallow_boundary: false,
+        }
     }
 
     /// The stats table of one commit per `(author name, diff)`. The Authors have no email, so an
@@ -243,7 +261,7 @@ mod tests {
     #[hegel::test]
     fn every_stats_line_is_equally_wide(tc: hegel::TestCase) {
         let _plain = styling(false);
-        let out = render_stats(&tc.draw(any_stats_table()));
+        let out = report(&stats_report(tc.draw(any_stats_table())));
         let widths: Vec<usize> = out.lines().map(UnicodeWidthStr::width).collect();
         assert!(
             widths.windows(2).all(|w| w[0] == w[1]),
@@ -254,7 +272,7 @@ mod tests {
     #[hegel::test]
     fn stats_lines_never_end_in_whitespace(tc: hegel::TestCase) {
         let _plain = styling(false);
-        let out = render_stats(&tc.draw(any_stats_table()));
+        let out = report(&stats_report(tc.draw(any_stats_table())));
         for line in out.lines() {
             assert_eq!(line.trim_end(), line, "trailing space in:\n{out}");
         }
@@ -263,15 +281,15 @@ mod tests {
     #[test]
     fn columns_are_two_spaces_apart_with_numbers_right_aligned() {
         let _plain = styling(false);
-        let out =
-            render_stats(&table_of(&[("Ada", diff(3, 1, 2)), ("Bob", diff(1, 4, 0))]).unwrap());
+        let table = table_of(&[("Ada", diff(3, 1, 2)), ("Bob", diff(1, 4, 0))]).unwrap();
+        let out = report(&stats_report(table));
         assert_eq!(
             out,
             concat!(
                 "Author  Commits  Changed Files  Insertions  Deletions  Net Δ\n",
                 "Ada           1              3          +1         -2     -1\n",
                 "Bob           1              1          +4          0     +4\n",
-                "Total         2              4          +5         -2     +3"
+                "Total         2              4          +5         -2     +3\n",
             )
         );
     }
@@ -280,8 +298,8 @@ mod tests {
     #[test]
     fn only_the_header_and_total_rows_are_bold() {
         let _styled = styling(true);
-        let out =
-            render_stats(&table_of(&[("Ada", diff(3, 1, 2)), ("Bob", diff(1, 4, 0))]).unwrap());
+        let table = table_of(&[("Ada", diff(3, 1, 2)), ("Bob", diff(1, 4, 0))]).unwrap();
+        let out = report(&stats_report(table));
         let bold: Vec<bool> = out.lines().map(|l| l.contains('\u{1b}')).collect();
         assert_eq!(bold, [true, false, false, true], "{out:?}");
     }
@@ -293,8 +311,9 @@ mod tests {
         let table = table_of(&[
             ("Ada", diff(1, 1, 0)),
             ("Grace Brewster Hopper", diff(1, 1, 0)),
-        ]);
-        let out = render_stats(&table.unwrap());
+        ])
+        .unwrap();
+        let out = report(&stats_report(table));
         // Every line's first column is padded to the widest author, so the second column starts at
         // the same offset on all of them.
         let width = "Grace Brewster Hopper".len();
@@ -313,8 +332,8 @@ mod tests {
             commits: 3,
         }];
         assert_eq!(
-            render_reviews(&rows),
-            concat!("Reviewer/Tester  Commits\n", "Ada                    3")
+            report(&reviews_report(rows)),
+            concat!("Reviewer/Tester  Commits\n", "Ada                    3\n")
         );
     }
 
@@ -367,38 +386,52 @@ mod tests {
         assert_eq!(report(&empty), "");
     }
 
+    /// Rendered insertion, deletion, and net cells follow their sign rules across the full `u64`
+    /// range, including `0`, `i64::MAX`, and `u64::MAX`.
     #[hegel::test]
-    fn display_add_signs_nonzero(tc: hegel::TestCase) {
-        let n = tc.draw(generators::integers::<u64>());
-        let rendered = display_add(n);
-        if n == 0 {
-            assert_eq!(rendered, "0");
-        } else {
-            assert_eq!(rendered, format!("+{n}"));
-        }
-    }
+    fn line_count_signs_render_across_u64_bounds(tc: hegel::TestCase) {
+        const BOUNDARIES: [u64; 4] = [0, 1, i64::MAX.cast_unsigned(), u64::MAX];
+        let edge_or_any = || {
+            hegel::one_of!(
+                generators::sampled_from(BOUNDARIES.as_slice()),
+                generators::integers::<u64>(),
+            )
+        };
+        let files = tc.draw(generators::integers::<u64>());
+        let insertions = tc.draw(edge_or_any());
+        let deletions = tc.draw(edge_or_any());
 
-    #[hegel::test]
-    fn display_del_signs_nonzero(tc: hegel::TestCase) {
-        let n = tc.draw(generators::integers::<u64>());
-        let rendered = display_del(n);
-        if n == 0 {
-            assert_eq!(rendered, "0");
-        } else {
-            assert_eq!(rendered, format!("-{n}"));
-        }
-    }
+        let _plain = styling(false);
+        let table = table_of(&[("Ada", diff(files, insertions, deletions))]).unwrap();
+        let out = report(&stats_report(table));
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "unexpected report shape:\n{out}");
 
-    /// Across the full `i64` range (including `MIN`, `MAX`, `0`), `display_net` never panics and
-    /// follows its sign rules.
-    #[hegel::test]
-    fn display_net_signs_and_never_panics(tc: hegel::TestCase) {
-        let n = tc.draw(generators::integers::<i64>());
-        let rendered = display_net(n);
-        if n > 0 {
-            assert_eq!(rendered, format!("+{n}"));
+        let expected_ins = if insertions == 0 {
+            "0".to_string()
         } else {
-            assert_eq!(rendered, n.to_string());
+            format!("+{insertions}")
+        };
+        let expected_del = if deletions == 0 {
+            "0".to_string()
+        } else {
+            format!("-{deletions}")
+        };
+        let clamped_ins = i128::from(insertions).min(i128::from(i64::MAX));
+        let clamped_del = i128::from(deletions).min(i128::from(i64::MAX));
+        let net = clamped_ins - clamped_del;
+        let expected_net = if net > 0 {
+            format!("+{net}")
+        } else {
+            net.to_string()
+        };
+
+        for row in &lines[1..] {
+            let cols: Vec<&str> = row.split_whitespace().collect();
+            assert_eq!(cols.len(), 6, "unexpected columns in row: {row:?}");
+            assert_eq!(cols[3], expected_ins, "insertions in:\n{out}");
+            assert_eq!(cols[4], expected_del, "deletions in:\n{out}");
+            assert_eq!(cols[5], expected_net, "net in:\n{out}");
         }
     }
 }
