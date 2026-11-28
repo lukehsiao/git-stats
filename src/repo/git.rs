@@ -2,8 +2,11 @@
 
 use std::path::Path;
 
+use gix::revision::walk::{CommitTimeOrder, Sorting};
+
 use super::Selected;
 use crate::error::{Error, Result};
+use crate::model::DateWindow;
 
 /// Discover the git repository containing `path`, honoring `GIT_DIR` and related environment
 /// variables first.
@@ -14,27 +17,53 @@ pub(super) fn open(path: &Path) -> Result<gix::ThreadSafeRepository> {
 
 /// Select every commit in the git revision `range`, which defaults to `HEAD`. git knows no numstat
 /// ahead of the diff.
-pub(super) fn select<'r>(repo: &'r gix::Repository, range: Option<&str>) -> Result<Selected<'r>> {
+///
+/// When `prefilter_by_date` is set, traversal sorts by commit time so gix populates
+/// `info.commit_time` from the commit-graph when available, skipping out-of-window commits before
+/// object decoding while still walking every ancestor under clock skew.
+pub(super) fn select<'r>(
+    repo: &'r gix::Repository,
+    range: Option<&str>,
+    dates: DateWindow,
+    prefilter_by_date: bool,
+) -> Result<Selected<'r>> {
     let range = range.unwrap_or("HEAD");
     let (tips, hidden) = resolve_range(repo, range)?;
-    let walk = repo
+    // Load the commit-graph once and pass it into `rev_walk` so gix does not open it twice.
+    // When a graph is active, `rev_walk` bypasses the object cache, so commit decoding runs in
+    // parallel instead of streaming against a warm cache.
+    let commit_graph = repo.commit_graph_if_enabled().ok().flatten();
+    let parallel = commit_graph.is_some();
+    let mut platform = repo
         .rev_walk(tips)
         .with_hidden(hidden)
-        .all()
-        .map_err(|e| Error::WalkRange {
-            range: range.to_string(),
-            source: Box::new(e),
-        })?;
-    // Stream the IDs so each commit is read right after the traversal decoded it, while it is still
-    // in the object cache. A failure here comes before the commit's ID is known.
+        .with_commit_graph(commit_graph);
+    if prefilter_by_date {
+        // `ByCommitTime` traverses the whole range without stopping at an older parent, unlike
+        // `ByCommitTimeCutoff`, so backdated commits cannot hide newer ancestors.
+        platform = platform.sorting(Sorting::ByCommitTime(CommitTimeOrder::NewestFirst));
+    }
+    let walk = platform.all().map_err(|e| Error::WalkRange {
+        range: range.to_string(),
+        source: Box::new(e),
+    })?;
     let range = range.to_string();
-    Ok(Box::new(walk.map(move |info| {
-        info.map(|info| (info.id, None))
-            .map_err(|e| Error::WalkRange {
-                range: range.clone(),
-                source: Box::new(e),
-            })
-    })))
+    let iter = walk.filter_map(move |info| match info {
+        Ok(info) => {
+            if prefilter_by_date && info.commit_time.is_some_and(|t| !dates.contains(t)) {
+                return None;
+            }
+            Some(Ok((info.id, None)))
+        }
+        Err(e) => Some(Err(Error::WalkRange {
+            range: range.clone(),
+            source: Box::new(e),
+        })),
+    });
+    Ok(Selected::GitWalk {
+        iter: Box::new(iter),
+        parallel,
+    })
 }
 
 /// A diff resource cache with the `.gitattributes` of the checkout, read from the index as gix

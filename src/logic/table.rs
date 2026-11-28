@@ -1,8 +1,7 @@
-use std::collections::HashMap;
-
 use clap::ValueEnum;
 
-use crate::model::{CommitMeta, Contributor, DiffStat};
+pub use crate::model::Counts;
+use crate::model::{ReviewsAccumulator, StatsAccumulator};
 
 /// A column of the stats table, in display order, and what `--sort` names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -26,34 +25,6 @@ impl Column {
     #[must_use]
     pub fn all() -> &'static [Self] {
         Self::value_variants()
-    }
-}
-
-/// The sums in one row of the stats table: an Author's, or the Total row's. Sums saturate rather
-/// than overflow.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Counts {
-    pub commits: u64,
-    pub files: u64,
-    pub insertions: u64,
-    pub deletions: u64,
-}
-
-impl Counts {
-    /// The net line delta, insertions minus deletions. Each side is clamped to `i64::MAX` first,
-    /// so the difference cannot overflow.
-    #[must_use]
-    pub fn net(&self) -> i64 {
-        let ins = i64::try_from(self.insertions).unwrap_or(i64::MAX);
-        let del = i64::try_from(self.deletions).unwrap_or(i64::MAX);
-        ins - del
-    }
-
-    fn add(&mut self, diff: DiffStat) {
-        self.commits = self.commits.saturating_add(1);
-        self.files = self.files.saturating_add(diff.files);
-        self.insertions = self.insertions.saturating_add(diff.insertions);
-        self.deletions = self.deletions.saturating_add(diff.deletions);
     }
 }
 
@@ -104,33 +75,23 @@ pub struct Report {
     pub reached_shallow_boundary: bool,
 }
 
-/// Build the stats table from each commit's metadata and numstat: one row per Author, keyed by
-/// [`Contributor::key`] with `email`, sorted by `sort`, plus the Total row. Returns `None` when
-/// there are no commits, since an empty table is not shown at all.
+/// Build the stats table from folded per-Author counts, sorted by `sort`, plus the Total row.
+/// Returns `None` when no commits were accumulated, since an empty table is not shown at all.
 ///
 /// Counts sort descending and keys A to Z, by byte value. With `reverse`, the column order is
 /// flipped. Ties sort by key, A to Z in both directions, so the order does not depend on which
 /// commit the walk saw first.
 #[must_use]
-pub fn stats_table(
-    commits: &[(CommitMeta, DiffStat)],
-    email: bool,
-    sort: Column,
-    reverse: bool,
-) -> Option<StatsTable> {
-    if commits.is_empty() {
+pub fn stats_table(stats: StatsAccumulator, sort: Column, reverse: bool) -> Option<StatsTable> {
+    if stats.is_empty() {
         return None;
     }
-    let mut by_key: HashMap<String, Counts> = HashMap::new();
     let mut total = Counts::default();
-    for (meta, diff) in commits {
-        by_key.entry(meta.author.key(email)).or_default().add(*diff);
-        total.add(*diff);
+    let mut rows: Vec<AuthorRow> = Vec::with_capacity(stats.len());
+    for (key, counts) in stats {
+        total.add_counts(counts);
+        rows.push(AuthorRow { key, counts });
     }
-    let mut rows: Vec<AuthorRow> = by_key
-        .into_iter()
-        .map(|(key, counts)| AuthorRow { key, counts })
-        .collect();
     // Every row has a distinct key, so the key tie-break makes the order total.
     rows.sort_unstable_by(|a, b| {
         let (x, y) = (&a.counts, &b.counts);
@@ -148,27 +109,11 @@ pub fn stats_table(
     Some(StatsTable { rows, total })
 }
 
-/// Build the reviews table from each commit's Reviewers: per Reviewer, keyed by
-/// [`Contributor::key`] with `email`, the commits they signed off on. A Reviewer is credited at most
-/// once per commit even if several of its trailers name them. Rows come in descending commit count,
+/// Build the reviews table from folded per-Reviewer counts. Rows come in descending commit count,
 /// ties by key, A to Z.
 #[must_use]
-pub fn reviews_table(reviewers: &[Vec<Contributor>], email: bool) -> Vec<Review> {
-    let mut counts: HashMap<String, u64> = HashMap::new();
-    let mut credited: Vec<String> = Vec::new();
-    for named in reviewers {
-        for r in named {
-            let key = r.key(email);
-            if !credited.contains(&key) {
-                credited.push(key);
-            }
-        }
-        for key in credited.drain(..) {
-            let n = counts.entry(key).or_default();
-            *n = n.saturating_add(1);
-        }
-    }
-    let mut rows: Vec<Review> = counts
+pub fn reviews_table(reviews: ReviewsAccumulator) -> Vec<Review> {
+    let mut rows: Vec<Review> = reviews
         .into_iter()
         .map(|(key, commits)| Review { key, commits })
         .collect();
@@ -180,6 +125,7 @@ pub fn reviews_table(reviewers: &[Vec<Contributor>], email: bool) -> Vec<Review>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{Contributor, DiffStat, ReviewsAccumulator, StatsAccumulator};
     use hegel::generators::{self, PrintableGenerator};
     use std::cmp::Ordering;
     use std::collections::{BTreeMap, BTreeSet};
@@ -191,20 +137,13 @@ mod tests {
         }
     }
 
-    fn authored_by(author: Contributor) -> CommitMeta {
-        CommitMeta {
-            author,
-            time_seconds: 0,
-        }
-    }
-
     /// A small Author pool forces grouping. It has multi-word names, so grouping and ordering see
     /// spaces, and names that differ only in case, so ordering sees byte order. One name has two
     /// emails, so `email` decides whether its commits share a row, and one name is empty, so its
     /// row is keyed by the email. `u32`-range diffs keep the sums of up to 200 commits inside `u64`
     /// and `i64`, so the test's own arithmetic cannot overflow before the code under test runs.
     #[hegel::composite]
-    fn commit_list(tc: &hegel::TestCase) -> Vec<(CommitMeta, DiffStat)> {
+    fn commit_list(tc: &hegel::TestCase) -> Vec<(Contributor, DiffStat)> {
         const AUTHORS: [(&str, &str); 8] = [
             ("Ada Lovelace", "ada@x"),
             ("Ada Lovelace", "lovelace@y"),
@@ -224,9 +163,35 @@ mod tests {
                 deletions: u64::from(tc.draw(generators::integers::<u32>())),
                 files: u64::from(tc.draw(generators::integers::<u32>())),
             };
-            commits.push((authored_by(who(name, email)), diff));
+            commits.push((who(name, email), diff));
         }
         commits
+    }
+
+    fn fold_stats(commits: &[(Contributor, DiffStat)], email: bool) -> StatsAccumulator {
+        let mut acc = StatsAccumulator::new();
+        let mut scratch = String::new();
+        for (author, diff) in commits {
+            acc.add_with_scratch(&author.name, &author.email, email, *diff, &mut scratch);
+        }
+        acc
+    }
+
+    fn fold_reviews(commits: &[Vec<Contributor>], email: bool) -> ReviewsAccumulator {
+        let mut acc = ReviewsAccumulator::new();
+        let mut seen = Vec::new();
+        let mut scratch = String::new();
+        for reviewers in commits {
+            acc.record_commit_with_scratch(
+                reviewers
+                    .iter()
+                    .map(|r| (r.name.as_str(), r.email.as_str())),
+                email,
+                &mut seen,
+                &mut scratch,
+            );
+        }
+        acc
     }
 
     fn any_column() -> impl PrintableGenerator<Column> {
@@ -239,7 +204,10 @@ mod tests {
 
     #[test]
     fn no_commits_build_no_table() {
-        assert_eq!(stats_table(&[], false, Column::Commits, false), None);
+        assert_eq!(
+            stats_table(StatsAccumulator::new(), Column::Commits, false),
+            None
+        );
     }
 
     /// Each row holds exactly the sums of the commits whose Author has its Contributor key, whatever
@@ -251,14 +219,14 @@ mod tests {
         let by = tc.draw(any_column());
         let reverse = tc.draw(generators::booleans());
         let mut expected: BTreeMap<String, Counts> = BTreeMap::new();
-        for (meta, diff) in &commits {
-            let e = expected.entry(meta.author.key(email)).or_default();
+        for (author, diff) in &commits {
+            let e = expected.entry(author.key(email)).or_default();
             e.commits += 1;
             e.files += diff.files;
             e.insertions += diff.insertions;
             e.deletions += diff.deletions;
         }
-        let table = stats_table(&commits, email, by, reverse);
+        let table = stats_table(fold_stats(&commits, email), by, reverse);
         let rows = table.as_ref().map_or(&[][..], StatsTable::rows);
         let actual: BTreeMap<String, Counts> =
             rows.iter().map(|r| (r.key.clone(), r.counts)).collect();
@@ -269,7 +237,7 @@ mod tests {
     #[hegel::test]
     fn total_matches_independent_sums(tc: hegel::TestCase) {
         let commits = tc.draw(commit_list());
-        let Some(table) = stats_table(&commits, false, Column::Commits, false) else {
+        let Some(table) = stats_table(fold_stats(&commits, false), Column::Commits, false) else {
             assert_eq!(commits, []);
             return;
         };
@@ -308,7 +276,7 @@ mod tests {
         let commits = tc.draw(commit_list());
         let by = tc.draw(any_column());
         let reverse = tc.draw(generators::booleans());
-        let table = stats_table(&commits, false, by, reverse);
+        let table = stats_table(fold_stats(&commits, false), by, reverse);
         let rows = table.as_ref().map_or(&[][..], StatsTable::rows);
         let ascending = (by == Column::Author) != reverse;
         for w in rows.windows(2) {
@@ -335,9 +303,9 @@ mod tests {
                 deletions: tc.draw(generators::integers::<u64>()),
                 files: tc.draw(generators::integers::<u64>()),
             };
-            commits.push((authored_by(who("boundary", "b@x")), diff));
+            commits.push((who("boundary", "b@x"), diff));
         }
-        let table = stats_table(&commits, false, Column::Commits, false).unwrap();
+        let table = stats_table(fold_stats(&commits, false), Column::Commits, false).unwrap();
         let saturated = |side: fn(&DiffStat) -> u64| {
             let sum: u128 = commits.iter().map(|(_, d)| u128::from(side(d))).sum();
             u64::try_from(sum).unwrap_or(u64::MAX)
@@ -389,7 +357,7 @@ mod tests {
                 *expected.entry(key).or_default() += 1;
             }
         }
-        let actual: BTreeMap<String, u64> = reviews_table(&commits, email)
+        let actual: BTreeMap<String, u64> = reviews_table(fold_reviews(&commits, email))
             .into_iter()
             .map(|r| (r.key, r.commits))
             .collect();
@@ -402,7 +370,7 @@ mod tests {
     fn reviews_sort_by_count_then_name(tc: hegel::TestCase) {
         let commits = tc.draw(reviewed_commits());
         let email = tc.draw(generators::booleans());
-        for w in reviews_table(&commits, email).windows(2) {
+        for w in reviews_table(fold_reviews(&commits, email)).windows(2) {
             let (a, b) = (&w[0], &w[1]);
             assert!(
                 a.commits > b.commits || (a.commits == b.commits && a.key < b.key),

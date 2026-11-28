@@ -6,8 +6,8 @@ use std::process::Command;
 
 mod common;
 
-use git_stats::model::{CommitMeta, DiffStat};
-use git_stats::repo::{Repo, Vcs};
+use git_stats::model::DiffStat;
+use git_stats::repo::{Commits, Query, Repo, Vcs};
 
 use common::{git, read, sum};
 
@@ -126,12 +126,11 @@ fn text_totals(out: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The Author name of each commit, in walk order.
-fn author_names(commits: &[(CommitMeta, DiffStat)]) -> Vec<&str> {
-    commits
-        .iter()
-        .map(|(m, _)| m.author.name.as_str())
-        .collect()
+/// The sorted distinct Author Contributor keys folded in `commits`.
+fn author_names(commits: &Commits) -> Vec<&str> {
+    let mut names: Vec<&str> = commits.stats.iter().map(|(k, _)| k).collect();
+    names.sort_unstable();
+    names
 }
 
 /// Whether a usable `jj` binary is on PATH; tests skip gracefully without one.
@@ -231,7 +230,13 @@ fn colocated_workspace_defaults_to_jj_unless_git_is_forced() {
     assert_eq!(read(&jj, Some("::@-")), git_commits);
 
     // In jj mode the range is a revset, where `HEAD` names nothing.
-    assert!(jj.read(Some("HEAD"), |_| true, false).is_err());
+    assert!(
+        jj.read(&Query {
+            range: Some("HEAD"),
+            ..Query::default()
+        })
+        .is_err()
+    );
 }
 
 #[test]
@@ -410,7 +415,7 @@ fn conflicted_merges_add_nothing() {
 
 /// The numstat of `source`'s `@-` when it is the boundary of a depth-2 clone, which reads it as a
 /// shallow boundary commit.
-fn shallow_boundary_numstat(source: &Fixture) -> (usize, DiffStat) {
+fn shallow_boundary_numstat(source: &Fixture) -> (u64, DiffStat) {
     source.jj(&["bookmark", "create", "kid", "-r", "@"]);
     source.jj(&["git", "export"]);
     let f = Fixture::shallow_clone(source, "kid", "2");

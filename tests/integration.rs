@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use git_stats::repo::{Repo, Vcs};
 
 mod common;
-use common::{git, git_available, read, report, reviewer, run, sum};
+use common::{author, git, git_available, has_author, read, report, reviewer, run, sum};
 
 /// `git stats | head` style usage closes stdout before the report is fully written. Rust ignores
 /// SIGPIPE, so a plain `print!` panics on the resulting EPIPE; the binary must instead die quietly
@@ -304,4 +304,101 @@ fn decode_failures_name_the_offending_commit() {
         err.to_string().contains(&bad),
         "error should name the undecodable commit {bad}: {err}"
     );
+}
+
+/// With a commit-graph present, date pre-filtering must remain exact under clock skew: a newer
+/// ancestor behind a backdated commit must survive `--since`, `--until` must isolate the backdated
+/// commit, and `--reviews` must still credit Reviewers from commits outside the date window.
+#[test]
+fn commit_graph_date_prefilter_stays_exact_under_clock_skew() {
+    if !git_available() {
+        eprintln!("git not available; skipping integration test");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    git(p, &["init", "-q", "-b", "main"]);
+
+    let commit_with_date =
+        |name: &str, email: &str, timestamp: &str, file: &str, body: &str, msg: &str| {
+            std::fs::write(p.join(file), body).unwrap();
+            git(p, &["add", "."]);
+            let out = Command::new("git")
+                .current_dir(p)
+                .args([
+                    "-c",
+                    &format!("user.name={name}"),
+                    "-c",
+                    &format!("user.email={email}"),
+                    "commit",
+                    "-q",
+                    "-m",
+                    msg,
+                ])
+                .env("GIT_AUTHOR_DATE", timestamp)
+                .env("GIT_COMMITTER_DATE", timestamp)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "commit failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+    // Root is in 2024, its child is backdated to 2020 (clock skew), and HEAD is in 2024.
+    commit_with_date(
+        "Skewed",
+        "skewed@example.com",
+        "2024-06-01T00:00:00Z",
+        "a.txt",
+        "1\n2\n",
+        "root\n\nReviewed-by: EarlyRev <early@example.com>\n",
+    );
+    commit_with_date(
+        "Backdated",
+        "backdated@example.com",
+        "2020-01-01T00:00:00Z",
+        "b.txt",
+        "x\n",
+        "backdated\n\nReviewed-by: MidRev <mid@example.com>\n",
+    );
+    commit_with_date(
+        "Latest",
+        "latest@example.com",
+        "2024-07-01T00:00:00Z",
+        "c.txt",
+        "y\n",
+        "latest\n\nReviewed-by: LateRev <late@example.com>\n",
+    );
+    git(p, &["commit-graph", "write", "--reachable"]);
+
+    let repo = Repo::open(p, Vcs::Git).unwrap();
+
+    // Commit-graph date pre-filtering without `--reviews` must keep both 2024 commits, including
+    // `Skewed` behind the backdated 2020 child, and resolve `Latest`'s parent tree accurately.
+    let since = report(&repo, &["--since", "2024-01-01"]);
+    assert!(has_author(&since, "Skewed"), "{since:#?}");
+    assert!(has_author(&since, "Latest"), "{since:#?}");
+    assert!(!has_author(&since, "Backdated"), "{since:#?}");
+    assert_eq!(author(&since, "Skewed").counts.insertions, 2);
+    assert_eq!(author(&since, "Latest").counts.insertions, 1);
+
+    // `--until` keeps only the backdated 2020 commit.
+    let until = report(&repo, &["--until", "2022-01-01"]);
+    assert!(has_author(&until, "Backdated"), "{until:#?}");
+    assert!(!has_author(&until, "Skewed"), "{until:#?}");
+    assert!(!has_author(&until, "Latest"), "{until:#?}");
+    assert_eq!(author(&until, "Backdated").counts.insertions, 1);
+
+    // `--reviews` with `--since` filters stats to 2024 while still crediting every Reviewer in the
+    // range, including the backdated 2020 commit's Reviewer.
+    let with_reviews = report(&repo, &["--since", "2024-01-01", "--reviews"]);
+    assert!(has_author(&with_reviews, "Skewed"), "{with_reviews:#?}");
+    assert!(has_author(&with_reviews, "Latest"), "{with_reviews:#?}");
+    assert!(!has_author(&with_reviews, "Backdated"), "{with_reviews:#?}");
+    assert_eq!(reviewer(&with_reviews, "EarlyRev").commits, 1);
+    assert_eq!(reviewer(&with_reviews, "MidRev").commits, 1);
+    assert_eq!(reviewer(&with_reviews, "LateRev").commits, 1);
 }
