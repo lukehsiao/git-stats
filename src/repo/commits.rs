@@ -1,79 +1,123 @@
 //! Commit reading: decodes selected commits, resolves `.mailmap` identities, folds Reviewer
-//! trailers and known numstats, interns Author keys, and plans Phase 2 tree-diff jobs.
+//! trailers and known numstats, interns Contributor keys, and builds the tree-diff plan.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use gix::bstr::{BStr, ByteSlice as _};
 use gix::objs::FindExt as _;
 
-use super::{DiffJob, Query, WORKER_PACK_CACHE_BYTES, configure_worker_caches, diff};
+use super::{
+    ContributorSlot, DiffJob, DiffPlan, Query, WORKER_PACK_CACHE_BYTES, configure_worker_caches,
+    diff, run_chunked_parallel,
+};
 use crate::error::{Error, Result, Source};
 use crate::model::{Contributor, Counts, DiffStat, ReviewsAccumulator};
 
-/// Result of Phase 1 commit reading, ready for Phase 2 parallel diff folding.
-pub(super) struct Phase1 {
-    pub(super) author_keys: Vec<String>,
-    pub(super) known_counts: Vec<Counts>,
-    pub(super) jobs: Vec<DiffJob>,
+/// Result of commit decoding, ready for parallel tree-diff folding.
+pub(super) struct DecodedCommits {
+    pub(super) diff_plan: DiffPlan,
     pub(super) reviews: Option<ReviewsAccumulator>,
     pub(super) reached_shallow_boundary: bool,
 }
 
+/// Thread-local intern slot index before parallel results merge into global [`ContributorSlot`]s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LocalSlot(u32);
+
+/// Dense slot index used by [`ContributorInterner`] so global and thread-local index spaces stay
+/// distinct in the type system.
+trait SlotIndex: Copy {
+    fn from_usize(index: usize) -> Self;
+    fn as_usize(self) -> usize;
+}
+
+impl SlotIndex for ContributorSlot {
+    fn from_usize(index: usize) -> Self {
+        Self::from_usize(index)
+    }
+
+    fn as_usize(self) -> usize {
+        Self::as_usize(self)
+    }
+}
+
+impl SlotIndex for LocalSlot {
+    fn from_usize(index: usize) -> Self {
+        Self(u32::try_from(index).expect("distinct contributor count fits in u32"))
+    }
+
+    fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
 /// A kept commit whose base parent tree ID still needs lookup against `tree_ids`.
 #[derive(Clone, Copy)]
-struct PendingDiff {
-    author: u32,
+struct PendingDiff<S> {
+    contributor: S,
     id: gix::ObjectId,
     tree: gix::ObjectId,
     base: Option<gix::ObjectId>,
 }
 
-/// Interns Author Contributor keys to dense `u32` indices and folds commits whose numstat is
-/// already known in Phase 1 (merges and jj conflict diffs).
-#[derive(Default)]
-struct AuthorInterner {
-    index: HashMap<String, u32>,
+/// Interns Contributor keys to dense slot indices and folds commits whose numstat is already known
+/// during decoding (merges and jj conflict diffs).
+struct ContributorInterner<S> {
+    index: HashMap<String, S>,
     keys: Vec<String>,
     known: Vec<Counts>,
 }
 
-impl AuthorInterner {
-    fn intern(&mut self, key: &str) -> u32 {
-        if let Some(&id) = self.index.get(key) {
-            return id;
+impl<S> Default for ContributorInterner<S> {
+    fn default() -> Self {
+        Self {
+            index: HashMap::new(),
+            keys: Vec::new(),
+            known: Vec::new(),
         }
-        let id = u32::try_from(self.keys.len()).expect("distinct author count fits in u32");
+    }
+}
+
+impl<S: SlotIndex> ContributorInterner<S> {
+    fn intern(&mut self, key: &str) -> S {
+        if let Some(&slot) = self.index.get(key) {
+            return slot;
+        }
+        let slot = S::from_usize(self.keys.len());
         let owned = key.to_owned();
         self.keys.push(owned.clone());
         self.known.push(Counts::default());
-        self.index.insert(owned, id);
-        id
+        self.index.insert(owned, slot);
+        slot
     }
 
-    fn add_known(&mut self, author: u32, diff: DiffStat) {
-        self.known[author as usize].add_commit(diff);
+    fn add_known(&mut self, contributor: S, diff: DiffStat) {
+        self.known[contributor.as_usize()].add_commit(diff);
+    }
+
+    fn add_counts(&mut self, contributor: S, counts: Counts) {
+        self.known[contributor.as_usize()].add_counts(counts);
     }
 }
 
 /// Reusable per-worker decode buffers and accumulators.
-struct DecodeState {
+struct DecodeState<S> {
     buf: Vec<u8>,
     key_scratch: String,
     seen_reviewers: Vec<String>,
-    authors: AuthorInterner,
+    contributors: ContributorInterner<S>,
     reviews: Option<ReviewsAccumulator>,
     reached_shallow_boundary: bool,
 }
 
-impl DecodeState {
+impl<S> DecodeState<S> {
     fn new(reviews: bool) -> Self {
         Self {
             buf: Vec::new(),
             key_scratch: String::new(),
             seen_reviewers: Vec::new(),
-            authors: AuthorInterner::default(),
+            contributors: ContributorInterner::default(),
             reviews: reviews.then(ReviewsAccumulator::new),
             reached_shallow_boundary: false,
         }
@@ -111,13 +155,13 @@ pub(super) fn read_sequential<'r>(
     mailmap: &gix::mailmap::Snapshot,
     shallow: Option<&gix::shallow::Commits>,
     query: &Query<'_>,
-) -> Result<Phase1> {
+) -> Result<DecodedCommits> {
     let ctx = DecodeContext {
         mailmap,
         shallow,
         query,
     };
-    let mut state = DecodeState::new(query.reviews);
+    let mut state: DecodeState<ContributorSlot> = DecodeState::new(query.reviews);
     let mut tree_ids = HashMap::new();
     let mut pending = Vec::new();
     for item in commits {
@@ -132,20 +176,19 @@ pub(super) fn read_sequential<'r>(
         tree_ids.insert(id, tree);
     }
     let jobs = resolve_base_trees(pending, &mut tree_ids, &mut FallbackRepo::Borrowed(repo))?;
-    Ok(Phase1 {
-        author_keys: state.authors.keys,
-        known_counts: state.authors.known,
-        jobs,
+    Ok(DecodedCommits {
+        diff_plan: DiffPlan::new(state.contributors.keys, state.contributors.known, jobs),
         reviews: state.reviews,
         reached_shallow_boundary: state.reached_shallow_boundary,
     })
 }
 
-/// Per-thread output from parallel Phase 1 commit decoding.
-struct ThreadResult {
-    state: DecodeState,
+/// Per-thread state and output for parallel commit decoding.
+struct ParallelWorker {
+    repo: gix::Repository,
+    state: DecodeState<LocalSlot>,
     tree_ids: Vec<(gix::ObjectId, gix::ObjectId)>,
-    pending_chunks: Vec<(usize, Vec<PendingDiff>)>,
+    pending_chunks: Vec<(usize, Vec<PendingDiff<LocalSlot>>)>,
 }
 
 /// Decode `items` in parallel across the rayon pool when `jj` or a commit-graph supplied commit
@@ -156,17 +199,14 @@ pub(super) fn read_parallel(
     mailmap: &gix::mailmap::Snapshot,
     shallow: Option<&gix::shallow::Commits>,
     query: &Query<'_>,
-) -> Result<Phase1> {
+) -> Result<DecodedCommits> {
     // 256 commits per chunk keeps packfile pages warm per thread while keeping small histories
     // balanced across cores.
     const MAX_CHUNK: usize = 256;
-    const CHUNKS_PER_THREAD: usize = 4;
 
     if items.is_empty() {
-        return Ok(Phase1 {
-            author_keys: Vec::new(),
-            known_counts: Vec::new(),
-            jobs: Vec::new(),
+        return Ok(DecodedCommits {
+            diff_plan: DiffPlan::empty(),
             reviews: query.reviews.then(ReviewsAccumulator::new),
             reached_shallow_boundary: false,
         });
@@ -177,108 +217,101 @@ pub(super) fn read_parallel(
         shallow,
         query,
     };
-    let threads = rayon::current_num_threads().max(1);
-    let chunk_size = (items.len() / threads.saturating_mul(CHUNKS_PER_THREAD)).clamp(1, MAX_CHUNK);
-
-    let next = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-    let per_thread: Vec<Result<Option<ThreadResult>>> = rayon::broadcast(|_| {
-        let mut local_repo: Option<gix::Repository> = None;
-        let mut out: Option<ThreadResult> = None;
-        while !failed.load(Ordering::Relaxed) {
-            if next.load(Ordering::Relaxed) >= items.len() {
-                break;
-            }
-            let start = next.fetch_add(chunk_size, Ordering::Relaxed);
-            if start >= items.len() {
-                break;
-            }
-            let end = (start + chunk_size).min(items.len());
-            let local = local_repo.get_or_insert_with(|| {
-                let mut r = repo.to_thread_local();
-                // Each commit is decoded once in Phase 1, so skip the object cache and cap the
-                // pack delta cache.
-                configure_worker_caches(&mut r, 0, WORKER_PACK_CACHE_BYTES);
-                r
-            });
-            let acc = out.get_or_insert_with(|| ThreadResult {
+    let workers = run_chunked_parallel(
+        items,
+        MAX_CHUNK,
+        || {
+            let mut local = repo.to_thread_local();
+            // Each commit is decoded once here, so skip the object cache and cap the pack delta
+            // cache.
+            configure_worker_caches(&mut local, None, Some(WORKER_PACK_CACHE_BYTES));
+            ParallelWorker {
+                repo: local,
                 state: DecodeState::new(query.reviews),
                 tree_ids: Vec::new(),
                 pending_chunks: Vec::new(),
-            });
+            }
+        },
+        |worker, start, chunk, cancel| {
             let mut chunk_pending = Vec::new();
-            for &(id, known) in &items[start..end] {
-                if failed.load(Ordering::Relaxed) {
-                    return Ok(None);
+            for &(id, known) in chunk {
+                if cancel.is_cancelled() {
+                    return Ok(());
                 }
-                let tree =
-                    match decode_one(local, &ctx, id, known, &mut acc.state, &mut chunk_pending) {
-                        Ok(tree) => tree,
-                        Err(source) => {
-                            failed.store(true, Ordering::Relaxed);
-                            return Err(Error::ReadCommit {
-                                id: id.to_string(),
-                                source,
-                            });
-                        }
-                    };
-                acc.tree_ids.push((id, tree));
+                let tree = decode_one(
+                    &worker.repo,
+                    &ctx,
+                    id,
+                    known,
+                    &mut worker.state,
+                    &mut chunk_pending,
+                )
+                .map_err(|source| Error::ReadCommit {
+                    id: id.to_string(),
+                    source,
+                })?;
+                worker.tree_ids.push((id, tree));
             }
             if !chunk_pending.is_empty() {
-                acc.pending_chunks.push((start, chunk_pending));
+                worker.pending_chunks.push((start, chunk_pending));
             }
-        }
-        Ok(out)
-    });
+            Ok(())
+        },
+    )?;
 
-    merge_parallel_results(repo, per_thread, items.len(), query.reviews)
+    merge_parallel_results(repo, workers, items.len(), query.reviews)
 }
 
-/// Merge per-thread Phase 1 results into one walk-ordered job list and global Author table.
+/// Merge per-thread commit decode results into one walk-ordered diff plan and global Contributor
+/// lookup.
 fn merge_parallel_results(
     repo: &gix::ThreadSafeRepository,
-    per_thread: Vec<Result<Option<ThreadResult>>>,
+    workers: Vec<ParallelWorker>,
     item_count: usize,
     want_reviews: bool,
-) -> Result<Phase1> {
-    let mut global_authors = AuthorInterner::default();
+) -> Result<DecodedCommits> {
+    let mut global_contributors: ContributorInterner<ContributorSlot> =
+        ContributorInterner::default();
     let mut reviews = want_reviews.then(ReviewsAccumulator::new);
     let mut reached_shallow_boundary = false;
     let mut tree_ids = HashMap::with_capacity(item_count);
-    let mut ordered_chunks: Vec<(usize, Vec<PendingDiff>)> = Vec::new();
+    let mut ordered_chunks: Vec<(usize, Vec<PendingDiff<ContributorSlot>>)> = Vec::new();
 
-    for thread in per_thread {
-        let Some(res) = thread? else {
-            continue;
-        };
-        reached_shallow_boundary |= res.state.reached_shallow_boundary;
-        if let (Some(total), Some(part)) = (&mut reviews, res.state.reviews) {
+    for worker in workers {
+        reached_shallow_boundary |= worker.state.reached_shallow_boundary;
+        if let (Some(total), Some(part)) = (&mut reviews, worker.state.reviews) {
             total.merge(part);
         }
-        for (id, tree) in res.tree_ids {
+        for (id, tree) in worker.tree_ids {
             tree_ids.insert(id, tree);
         }
-        let remap: Vec<u32> = res
+        let remap: Vec<ContributorSlot> = worker
             .state
-            .authors
+            .contributors
             .keys
             .iter()
-            .zip(res.state.authors.known)
+            .zip(worker.state.contributors.known)
             .map(|(key, counts)| {
-                let id = global_authors.intern(key);
-                global_authors.known[id as usize].add_counts(counts);
-                id
+                let slot = global_contributors.intern(key);
+                global_contributors.add_counts(slot, counts);
+                slot
             })
             .collect();
-        for (start, mut chunk) in res.pending_chunks {
-            for item in &mut chunk {
-                item.author = remap[item.author as usize];
-            }
-            ordered_chunks.push((start, chunk));
+        for (start, chunk) in worker.pending_chunks {
+            let remapped = chunk
+                .into_iter()
+                .map(|item| PendingDiff {
+                    contributor: remap[item.contributor.as_usize()],
+                    id: item.id,
+                    tree: item.tree,
+                    base: item.base,
+                })
+                .collect();
+            ordered_chunks.push((start, remapped));
         }
     }
 
-    // Preserve walk order across chunks so Phase 2 diff workers keep adjacent parent and child
+    // Preserve walk order across chunks so parallel diff workers keep adjacent parent and child
     // trees hot in their object caches.
     ordered_chunks.sort_unstable_by_key(|(start, _)| *start);
     let total_pending: usize = ordered_chunks.iter().map(|(_, c)| c.len()).sum();
@@ -288,10 +321,8 @@ fn merge_parallel_results(
     }
 
     let jobs = resolve_base_trees(pending, &mut tree_ids, &mut FallbackRepo::Lazy(repo, None))?;
-    Ok(Phase1 {
-        author_keys: global_authors.keys,
-        known_counts: global_authors.known,
-        jobs,
+    Ok(DecodedCommits {
+        diff_plan: DiffPlan::new(global_contributors.keys, global_contributors.known, jobs),
         reviews,
         reached_shallow_boundary,
     })
@@ -299,13 +330,13 @@ fn merge_parallel_results(
 
 /// Decode commit `id`, update shallow and Reviewer state, evaluate date before `.mailmap`
 /// resolution and Author matching, and either fold a known numstat or append a `PendingDiff`.
-fn decode_one(
+fn decode_one<S: SlotIndex>(
     repo: &gix::Repository,
     ctx: &DecodeContext<'_>,
     id: gix::ObjectId,
     known: Option<DiffStat>,
-    state: &mut DecodeState,
-    pending: &mut Vec<PendingDiff>,
+    state: &mut DecodeState<S>,
+    pending: &mut Vec<PendingDiff<S>>,
 ) -> std::result::Result<gix::ObjectId, Source> {
     // Decode the header once into a reusable buffer; individual accessors on `gix::Commit` would
     // each rescan the raw bytes.
@@ -346,7 +377,7 @@ fn decode_one(
         ctx.query.email,
         &mut state.key_scratch,
     );
-    let author = state.authors.intern(key);
+    let contributor = state.contributors.intern(key);
 
     // A merge adds nothing, as `git log --numstat` reports it. At the shallow boundary, git grafts
     // a merge as parentless, and jj gives it its virtual root commit as its only parent. So
@@ -355,9 +386,11 @@ fn decode_one(
     // diff, and only jj sees past a conflict's `.jjconflict-*` trees.
     let is_merge = commit.parents.len() > 1;
     if is_merge && !is_boundary {
-        state.authors.add_known(author, DiffStat::default());
+        state
+            .contributors
+            .add_known(contributor, DiffStat::default());
     } else if let Some(diff) = known {
-        state.authors.add_known(author, diff);
+        state.contributors.add_known(contributor, diff);
     } else {
         let base = if is_boundary {
             None
@@ -365,7 +398,7 @@ fn decode_one(
             commit.parents().next()
         };
         pending.push(PendingDiff {
-            author,
+            contributor,
             id,
             tree,
             base,
@@ -374,10 +407,10 @@ fn decode_one(
     Ok(tree)
 }
 
-/// Resolve each planned `base` commit ID to its tree ID using `tree_ids` from Phase 1, opening
-/// `fallback_repo` only when a parent lies outside the decoded commit set.
+/// Resolve each planned `base` commit ID to its tree ID using `tree_ids` from commit decoding,
+/// opening `fallback_repo` only when a parent lies outside the decoded commit set.
 fn resolve_base_trees(
-    pending: Vec<PendingDiff>,
+    pending: Vec<PendingDiff<ContributorSlot>>,
     tree_ids: &mut HashMap<gix::ObjectId, gix::ObjectId>,
     fallback_repo: &mut FallbackRepo<'_>,
 ) -> Result<Vec<DiffJob>> {
@@ -408,7 +441,7 @@ fn resolve_base_trees(
             }),
         };
         resolved.push(DiffJob {
-            author: item.author,
+            contributor: item.contributor,
             id: item.id,
             tree: item.tree,
             base_tree,

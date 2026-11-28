@@ -11,53 +11,248 @@ mod diff;
 mod git;
 mod jj;
 
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use clap::ValueEnum;
 
 use crate::error::{Error, Result};
-use crate::model::{DateWindow, DiffStat, ReviewsAccumulator, StatsAccumulator};
+use crate::model::{Counts, DateWindow, DiffStat, ReviewsAccumulator, StatsAccumulator};
 
 /// Object cache size for the single walk thread, dropped before parallel workers start. 8 MiB
-/// keeps commits decoded by `rev_walk` warm for sequential Phase 1 reading.
+/// keeps commits decoded by `rev_walk` warm for sequential commit reading.
 const WALK_OBJECT_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Per-worker object cache size for diff threads. 256 KiB holds adjacent commits' shared trees.
-/// Larger caches retain multi-megabyte blobs whose evicted buffers stay oversized in gix's
-/// length-weighted LRU free list across long-lived workers.
 const WORKER_OBJECT_CACHE_BYTES: usize = 256 * 1024;
 
-/// Per-worker pack delta-base cache size for parallel workers. Replaces gix's default 96 MiB
-/// `StaticLinkedList<64>` with an O(1) memory-capped hashmap. 4 MiB keeps pack delta chains fast
-/// while bounding peak memory across long-lived worker threads.
-const WORKER_PACK_CACHE_BYTES: usize = 4 * 1024 * 1024;
+/// Per-worker pack delta-base cache size for parallel workers. 3 MiB keeps long pack delta chains
+/// fast on full histories while keeping total cache memory low across all active threads.
+const WORKER_PACK_CACHE_BYTES: usize = 3 * 1024 * 1024;
+
+/// Target number of chunks per rayon thread. Four chunks per thread balances uneven commit costs
+/// across cores without adding excess atomic-cursor contention.
+const CHUNKS_PER_THREAD: usize = 4;
+
+/// Two-generation byte-capped cache using exact-sized `Box<[u8]>` payloads.
+///
+/// gix's `MemoryCappedHashmap` weighs entries by `Vec::len()` and pushes evicted or rejected
+/// oversized `Vec`s onto an unbounded free list, so small cached objects inherit multi-megabyte
+/// capacities across long-lived workers. Storing `Box<[u8]>` and rotating generations when the
+/// active half fills enforces a hard memory cap of at most `cap_bytes` per worker.
+struct BoundedByteCache<K, V> {
+    current: HashMap<K, (Box<[u8]>, V)>,
+    previous: HashMap<K, (Box<[u8]>, V)>,
+    current_bytes: usize,
+    half_cap: usize,
+}
+
+impl<K: Eq + Hash, V: Copy> BoundedByteCache<K, V> {
+    /// 64 bytes accounts for the hash table slot and boxed slice header, so many tiny objects
+    /// cannot exceed the byte cap through map metadata alone.
+    const ENTRY_OVERHEAD: usize = 64;
+
+    fn new(cap_bytes: usize) -> Self {
+        Self {
+            current: HashMap::new(),
+            previous: HashMap::new(),
+            current_bytes: 0,
+            half_cap: (cap_bytes / 2).max(1),
+        }
+    }
+
+    fn put(&mut self, key: K, data: &[u8], meta: V) {
+        let entry_bytes = data.len().saturating_add(Self::ENTRY_OVERHEAD);
+        if entry_bytes > self.half_cap {
+            return;
+        }
+        if self.current_bytes.saturating_add(entry_bytes) > self.half_cap {
+            self.previous = std::mem::take(&mut self.current);
+            self.current_bytes = 0;
+        }
+        match self.current.insert(key, (Box::from(data), meta)) {
+            None => self.current_bytes = self.current_bytes.saturating_add(entry_bytes),
+            Some((old_data, _)) => {
+                self.current_bytes = self
+                    .current_bytes
+                    .saturating_sub(old_data.len())
+                    .saturating_add(data.len());
+            }
+        }
+    }
+
+    fn get(&self, key: &K, out: &mut Vec<u8>) -> Option<V> {
+        let (data, meta) = self.current.get(key).or_else(|| self.previous.get(key))?;
+        out.clear();
+        out.extend_from_slice(data);
+        Some(*meta)
+    }
+
+    #[cfg(test)]
+    fn tracked_bytes(&self) -> usize {
+        let map_bytes = |map: &HashMap<K, (Box<[u8]>, V)>| -> usize {
+            map.values()
+                .map(|(data, _)| data.len().saturating_add(Self::ENTRY_OVERHEAD))
+                .sum()
+        };
+        map_bytes(&self.current).saturating_add(map_bytes(&self.previous))
+    }
+}
+
+/// Strictly bounded pack delta-base cache for parallel worker repositories.
+struct BoundedPackCache(BoundedByteCache<(u32, u64), (gix::object::Kind, usize)>);
+
+impl BoundedPackCache {
+    fn new(cap_bytes: usize) -> Self {
+        Self(BoundedByteCache::new(cap_bytes))
+    }
+}
+
+impl gix::odb::pack::cache::DecodeEntry for BoundedPackCache {
+    fn put(
+        &mut self,
+        pack_id: u32,
+        offset: u64,
+        data: &[u8],
+        kind: gix::object::Kind,
+        compressed_size: usize,
+    ) {
+        self.0.put((pack_id, offset), data, (kind, compressed_size));
+    }
+
+    fn get(
+        &mut self,
+        pack_id: u32,
+        offset: u64,
+        out: &mut Vec<u8>,
+    ) -> Option<(gix::object::Kind, usize)> {
+        self.0.get(&(pack_id, offset), out)
+    }
+}
+
+/// Strictly bounded object cache for parallel worker repositories.
+struct BoundedObjectCache(BoundedByteCache<gix::ObjectId, gix::object::Kind>);
+
+impl BoundedObjectCache {
+    fn new(cap_bytes: usize) -> Self {
+        Self(BoundedByteCache::new(cap_bytes))
+    }
+}
+
+impl gix::odb::pack::cache::Object for BoundedObjectCache {
+    fn put(&mut self, id: gix::ObjectId, kind: gix::object::Kind, data: &[u8]) {
+        self.0.put(id, data, kind);
+    }
+
+    fn get(&mut self, id: &gix::ObjectId, out: &mut Vec<u8>) -> Option<gix::object::Kind> {
+        self.0.get(id, out)
+    }
+}
 
 /// Configure bounded object and pack caches on a long-lived worker repository. Explicit git
 /// configuration (`core.deltaBaseCacheLimit`, `gitoxide.core.defaultPackCacheMemoryLimit`, or
 /// `gitoxide.objects.cacheLimit`) takes precedence.
-pub(super) fn configure_worker_caches(
+fn configure_worker_caches(
     repo: &mut gix::Repository,
-    object_cache_bytes: usize,
-    pack_cache_bytes: usize,
+    object_cache_bytes: Option<usize>,
+    pack_cache_bytes: Option<usize>,
 ) {
-    if object_cache_bytes > 0 {
-        repo.object_cache_size_if_unset(object_cache_bytes);
+    let (object_cache_configured, pack_cache_configured) = {
+        let config = repo.config_snapshot();
+        (
+            config.integer("gitoxide.objects.cacheLimit").is_some(),
+            config.integer("core.deltaBaseCacheLimit").is_some()
+                || config
+                    .integer("gitoxide.core.defaultPackCacheMemoryLimit")
+                    .is_some(),
+        )
+    };
+    if let Some(bytes) = object_cache_bytes.filter(|&bytes| bytes > 0)
+        && !repo.objects.has_object_cache()
+        && !object_cache_configured
+    {
+        repo.objects
+            .set_object_cache(move || Box::new(BoundedObjectCache::new(bytes)));
     }
-    if pack_cache_bytes == 0 {
-        return;
+    if let Some(bytes) = pack_cache_bytes.filter(|&bytes| bytes > 0)
+        && !pack_cache_configured
+    {
+        repo.objects
+            .set_pack_cache(move || Box::new(BoundedPackCache::new(bytes)));
     }
-    let config = repo.config_snapshot();
-    let pack_cache_configured = config.integer("core.deltaBaseCacheLimit").is_some()
-        || config
-            .integer("gitoxide.core.defaultPackCacheMemoryLimit")
-            .is_some();
-    if !pack_cache_configured {
-        repo.objects.set_pack_cache(move || {
-            Box::new(gix::odb::pack::cache::lru::MemoryCappedHashmap::new(
-                pack_cache_bytes,
-            ))
-        });
+}
+
+/// Cooperative cancellation flag shared across parallel workers so sibling threads stop early
+/// after any worker fails.
+struct CancelFlag(AtomicBool);
+
+impl CancelFlag {
+    fn new() -> Self {
+        Self(AtomicBool::new(false))
     }
+
+    fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Process `items` in contiguous chunks across the current rayon thread pool.
+///
+/// Each active thread creates its local state lazily via `init` only when it claims its first
+/// chunk. Chunks hold at most `max_chunk` items so adjacent commits stay warm in per-thread
+/// caches. Returns the local states of threads that claimed work, or the first worker error.
+fn run_chunked_parallel<T, S>(
+    items: &[T],
+    max_chunk: usize,
+    init: impl Fn() -> S + Sync,
+    run_chunk: impl Fn(&mut S, usize, &[T], &CancelFlag) -> Result<()> + Sync,
+) -> Result<Vec<S>>
+where
+    T: Sync,
+    S: Send,
+{
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let threads = rayon::current_num_threads().max(1);
+    let chunk_size =
+        (items.len() / threads.saturating_mul(CHUNKS_PER_THREAD)).clamp(1, max_chunk.max(1));
+
+    let next = AtomicUsize::new(0);
+    let cancel = CancelFlag::new();
+    let per_thread: Vec<Result<Option<S>>> = rayon::broadcast(|_| {
+        let mut state: Option<S> = None;
+        while !cancel.is_cancelled() {
+            if next.load(Ordering::Relaxed) >= items.len() {
+                break;
+            }
+            let start = next.fetch_add(chunk_size, Ordering::Relaxed);
+            if start >= items.len() {
+                break;
+            }
+            let end = (start + chunk_size).min(items.len());
+            let state = state.get_or_insert_with(&init);
+            if let Err(err) = run_chunk(state, start, &items[start..end], &cancel) {
+                cancel.cancel();
+                return Err(err);
+            }
+        }
+        Ok(state)
+    });
+
+    let mut results = Vec::with_capacity(per_thread.len());
+    for thread_result in per_thread {
+        if let Some(state) = thread_result? {
+            results.push(state);
+        }
+    }
+    Ok(results)
 }
 
 /// Which version control system reads the repository and interprets the revision range.
@@ -103,16 +298,95 @@ pub struct Commits {
     pub reached_shallow_boundary: bool,
 }
 
-/// One resolved tree-diff work item handed from commit reading to Phase 2 diff folding.
+/// Global slot index into a [`DiffPlan`]'s Contributor lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ContributorSlot(u32);
+
+impl ContributorSlot {
+    fn from_usize(index: usize) -> Self {
+        Self(u32::try_from(index).expect("distinct contributor count fits in u32"))
+    }
+
+    fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// One resolved tree-diff work item handed from commit decoding to parallel diff folding.
 #[derive(Clone, Copy)]
 struct DiffJob {
-    /// Interned Author index into the per-thread count table.
-    author: u32,
+    /// Global slot into the owning [`DiffPlan`]'s Contributor lookup.
+    contributor: ContributorSlot,
     /// Kept only so errors name the offending commit.
     id: gix::ObjectId,
     tree: gix::ObjectId,
     /// `None` diffs against the empty tree (root commits and shallow boundary commits).
     base_tree: Option<gix::ObjectId>,
+}
+
+/// Planned tree-diff jobs paired with the Contributor keys and pre-folded counts they index into.
+///
+/// `contributor_keys` and `known_counts` always have equal length, and every [`DiffJob::contributor`]
+/// lies within `0..slot_count()`.
+struct DiffPlan {
+    contributor_keys: Vec<String>,
+    known_counts: Vec<Counts>,
+    jobs: Vec<DiffJob>,
+}
+
+impl DiffPlan {
+    fn empty() -> Self {
+        Self {
+            contributor_keys: Vec::new(),
+            known_counts: Vec::new(),
+            jobs: Vec::new(),
+        }
+    }
+
+    fn new(contributor_keys: Vec<String>, known_counts: Vec<Counts>, jobs: Vec<DiffJob>) -> Self {
+        assert_eq!(
+            contributor_keys.len(),
+            known_counts.len(),
+            "contributor keys and known counts must have matching lengths"
+        );
+        debug_assert!(
+            jobs.iter()
+                .all(|job| job.contributor.as_usize() < contributor_keys.len()),
+            "every diff job must reference a valid contributor slot"
+        );
+        Self {
+            contributor_keys,
+            known_counts,
+            jobs,
+        }
+    }
+
+    fn slot_count(&self) -> usize {
+        self.contributor_keys.len()
+    }
+
+    fn jobs(&self) -> &[DiffJob] {
+        &self.jobs
+    }
+
+    fn add_diffed(&mut self, diffed: Vec<Counts>) {
+        assert_eq!(
+            self.known_counts.len(),
+            diffed.len(),
+            "diffed counts must match plan slot count"
+        );
+        for (total, added) in self.known_counts.iter_mut().zip(diffed) {
+            total.add_counts(added);
+        }
+    }
+
+    fn into_stats(self) -> StatsAccumulator {
+        let mut stats = StatsAccumulator::new();
+        for (key, counts) in self.contributor_keys.into_iter().zip(self.known_counts) {
+            stats.add_key_counts(key, counts);
+        }
+        stats
+    }
 }
 
 /// The commits an adapter selects: either already collected for parallel decoding, or a streaming
@@ -138,11 +412,10 @@ impl Revisions {
         &self,
         repo: &'r gix::Repository,
         range: Option<&str>,
-        dates: DateWindow,
-        prefilter_by_date: bool,
+        prefilter_dates: Option<DateWindow>,
     ) -> Result<Selected<'r>> {
         match self {
-            Self::Git => git::select(repo, range, dates, prefilter_by_date),
+            Self::Git => git::select(repo, range, prefilter_dates),
             Self::Jj(workspace) => jj::select(workspace, range),
         }
     }
@@ -200,25 +473,24 @@ impl Repo {
     /// Returns an error if the range cannot be resolved, a commit object cannot be read, or a
     /// commit's tree or its parent's tree cannot be diffed.
     pub fn read(&self, query: &Query<'_>) -> Result<Commits> {
-        enum Plan {
+        enum DecodeStrategy {
             Parallel(Vec<(gix::ObjectId, Option<DiffStat>)>),
-            Sequential(commits::Phase1),
+            Sequential(commits::DecodedCommits),
         }
 
         // The walk repository and its object cache drop at the end of this block, before parallel
         // commit decoding or diff workers open their own thread-local repositories.
-        let (cache, options, mailmap, shallow, plan) = {
+        let (cache, options, mailmap, shallow, strategy) = {
             let mut repo = self.repo.to_thread_local();
             // An unreadable shallow file degrades to "not shallow", so a boundary commit then
             // surfaces its missing parent as a read error when its numstat is computed.
             let shallow = repo.shallow_commits().ok().flatten();
-            let prefilter_by_date =
-                !query.dates.is_unbounded() && !query.reviews && shallow.is_none();
+            let prefilter_dates =
+                (!query.dates.is_unbounded() && !query.reviews && shallow.is_none())
+                    .then_some(query.dates);
             // The sequential path reuses the commits that `rev_walk` already decoded.
             repo.object_cache_size_if_unset(WALK_OBJECT_CACHE_BYTES);
-            let selected =
-                self.revisions
-                    .select(&repo, query.range, query.dates, prefilter_by_date)?;
+            let selected = self.revisions.select(&repo, query.range, prefilter_dates)?;
             // A bad index, `.gitattributes`, or rename config should fail before the walk, which
             // can take minutes, but after a bad range, which is the likelier mistake. Each diff
             // worker clones the cache and options.
@@ -226,16 +498,16 @@ impl Repo {
             let options = diff::options(&repo)?;
             let mailmap = repo.open_mailmap();
 
-            let plan = match selected {
-                Selected::Collected(items) => Plan::Parallel(items),
+            let strategy = match selected {
+                Selected::Collected(items) => DecodeStrategy::Parallel(items),
                 Selected::GitWalk {
                     iter,
                     parallel: true,
-                } => Plan::Parallel(iter.collect::<Result<_>>()?),
+                } => DecodeStrategy::Parallel(iter.collect::<Result<_>>()?),
                 Selected::GitWalk {
                     iter,
                     parallel: false,
-                } => Plan::Sequential(commits::read_sequential(
+                } => DecodeStrategy::Sequential(commits::read_sequential(
                     &repo,
                     iter,
                     &mailmap,
@@ -243,38 +515,26 @@ impl Repo {
                     query,
                 )?),
             };
-            (cache, options, mailmap, shallow, plan)
+            (cache, options, mailmap, shallow, strategy)
         };
 
-        let phase1 = match plan {
-            Plan::Sequential(phase1) => phase1,
-            Plan::Parallel(items) => {
+        let decoded = match strategy {
+            DecodeStrategy::Sequential(decoded) => decoded,
+            DecodeStrategy::Parallel(items) => {
                 commits::read_parallel(&self.repo, &items, &mailmap, shallow.as_ref(), query)?
             }
         };
 
-        let mut counts = phase1.known_counts;
-        if !phase1.jobs.is_empty() {
-            let diffed = diff::fold_all(
-                &self.repo,
-                &cache,
-                &options,
-                &phase1.jobs,
-                phase1.author_keys.len(),
-            )?;
-            for (total, added) in counts.iter_mut().zip(diffed) {
-                total.add_counts(added);
-            }
+        let mut diff_plan = decoded.diff_plan;
+        if !diff_plan.jobs().is_empty() {
+            let diffed = diff::fold_all(&self.repo, &cache, &options, &diff_plan)?;
+            diff_plan.add_diffed(diffed);
         }
 
-        let mut stats = StatsAccumulator::new();
-        for (key, author_counts) in phase1.author_keys.into_iter().zip(counts) {
-            stats.add_key_counts(key, author_counts);
-        }
         Ok(Commits {
-            stats,
-            reviews: phase1.reviews,
-            reached_shallow_boundary: phase1.reached_shallow_boundary,
+            stats: diff_plan.into_stats(),
+            reviews: decoded.reviews,
+            reached_shallow_boundary: decoded.reached_shallow_boundary,
         })
     }
 }
@@ -333,13 +593,13 @@ mod tests {
     use hegel::generators;
 
     use super::{
-        Revisions, Vcs, WORKER_OBJECT_CACHE_BYTES, WORKER_PACK_CACHE_BYTES,
-        configure_worker_caches, discover,
+        BoundedByteCache, Revisions, Vcs, WORKER_OBJECT_CACHE_BYTES, WORKER_PACK_CACHE_BYTES,
+        configure_worker_caches, discover, run_chunked_parallel,
     };
     use crate::error::Error;
 
     /// Worker cache configuration enables bounded object and pack caches by default and respects
-    /// explicit `core.deltaBaseCacheLimit` git configuration.
+    /// explicit `core.deltaBaseCacheLimit` and `gitoxide.objects.cacheLimit` git configuration.
     #[test]
     fn worker_caches_respect_explicit_git_config() {
         let dir = tempfile::tempdir().unwrap();
@@ -347,27 +607,124 @@ mod tests {
         assert!(!repo.objects.has_object_cache());
         configure_worker_caches(
             &mut repo,
-            WORKER_OBJECT_CACHE_BYTES,
-            WORKER_PACK_CACHE_BYTES,
+            Some(WORKER_OBJECT_CACHE_BYTES),
+            Some(WORKER_PACK_CACHE_BYTES),
         );
         assert!(repo.objects.has_object_cache());
         assert!(repo.objects.has_pack_cache());
 
-        // Setting `core.deltaBaseCacheLimit = 0` disables the pack cache in gix; worker setup
-        // must not re-enable it.
+        // Setting `core.deltaBaseCacheLimit = 0` or `gitoxide.objects.cacheLimit = 0` disables
+        // those caches in gix; worker setup must not re-enable them.
         std::fs::OpenOptions::new()
             .append(true)
             .open(dir.path().join("config"))
             .and_then(|mut f| {
                 use std::io::Write as _;
-                writeln!(f, "[core]\n\tdeltaBaseCacheLimit = 0")
+                writeln!(
+                    f,
+                    "[core]\n\tdeltaBaseCacheLimit = 0\n[gitoxide \"objects\"]\n\tcacheLimit = 0"
+                )
             })
             .unwrap();
         let mut repo = gix::open_opts(dir.path(), gix::open::Options::isolated()).unwrap();
-        assert!(!repo.objects.has_pack_cache());
-        configure_worker_caches(&mut repo, 0, WORKER_PACK_CACHE_BYTES);
         assert!(!repo.objects.has_object_cache());
         assert!(!repo.objects.has_pack_cache());
+        configure_worker_caches(
+            &mut repo,
+            Some(WORKER_OBJECT_CACHE_BYTES),
+            Some(WORKER_PACK_CACHE_BYTES),
+        );
+        assert!(!repo.objects.has_object_cache());
+        assert!(!repo.objects.has_pack_cache());
+    }
+
+    /// `BoundedByteCache` never exceeds its configured byte cap, skips oversized entries without
+    /// evicting cached ones, and returns exact stored bytes on every hit.
+    #[hegel::test]
+    fn bounded_byte_cache_enforces_cap_and_returns_stored_bytes(tc: hegel::TestCase) {
+        let cap_bytes = tc.draw(
+            generators::integers::<usize>()
+                .min_value(256)
+                .max_value(2048),
+        );
+        let mut cache = BoundedByteCache::<u8, u16>::new(cap_bytes);
+        let mut reference = std::collections::HashMap::<u8, (Vec<u8>, u16)>::new();
+        let ops = tc.draw(generators::integers::<usize>().min_value(1).max_value(64));
+        let mut out = Vec::new();
+        for _ in 0..ops {
+            let key = tc.draw(generators::integers::<u8>().max_value(15));
+            let len = tc.draw(generators::integers::<usize>().max_value(cap_bytes));
+            let fill = tc.draw(generators::integers::<u8>());
+            let meta = tc.draw(generators::integers::<u16>());
+            let payload = vec![fill; len];
+
+            cache.put(key, &payload, meta);
+            assert!(
+                cache.tracked_bytes() <= cap_bytes,
+                "tracked {} > cap {cap_bytes}",
+                cache.tracked_bytes()
+            );
+
+            let entry_bytes = len + BoundedByteCache::<u8, u16>::ENTRY_OVERHEAD;
+            if entry_bytes <= cache.half_cap {
+                reference.insert(key, (payload.clone(), meta));
+                assert_eq!(cache.get(&key, &mut out), Some(meta));
+                assert_eq!(out, payload);
+            }
+
+            let probe = tc.draw(generators::integers::<u8>().max_value(15));
+            if let Some(got_meta) = cache.get(&probe, &mut out) {
+                let (want_bytes, want_meta) = &reference[&probe];
+                assert_eq!(got_meta, *want_meta);
+                assert_eq!(out, *want_bytes);
+            }
+        }
+    }
+
+    /// Chunked parallel execution handles empty inputs, visits every item once with its true
+    /// starting offset, and propagates worker errors.
+    #[test]
+    fn run_chunked_parallel_visits_all_items_and_propagates_errors() {
+        let empty = run_chunked_parallel(&[] as &[usize], 4, Vec::<usize>::new, |_, _, _, _| {
+            panic!("empty input must not invoke workers")
+        })
+        .unwrap();
+        assert_eq!(empty, Vec::<Vec<usize>>::new());
+
+        let items: Vec<usize> = (0..100).collect();
+        let parts = run_chunked_parallel(&items, 7, Vec::<usize>::new, |acc, start, chunk, _| {
+            for (offset, &val) in chunk.iter().enumerate() {
+                assert_eq!(val, start + offset);
+                acc.push(val);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let mut seen: Vec<usize> = parts.into_iter().flatten().collect();
+        seen.sort_unstable();
+        assert_eq!(seen, items);
+
+        let err = run_chunked_parallel(
+            &items,
+            4,
+            || (),
+            |(), _, chunk, cancel| {
+                for &val in chunk {
+                    if cancel.is_cancelled() {
+                        return Ok(());
+                    }
+                    if val == 42 {
+                        return Err(Error::JjOutput {
+                            command: "test",
+                            output: "boom".to_string(),
+                        });
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::JjOutput { output, .. } if output == "boom"));
     }
 
     /// Every `--vcs` choice, with and without `GIT_DIR`, across a colocated workspace, a nested

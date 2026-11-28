@@ -18,14 +18,13 @@ pub(super) fn open(path: &Path) -> Result<gix::ThreadSafeRepository> {
 /// Select every commit in the git revision `range`, which defaults to `HEAD`. git knows no numstat
 /// ahead of the diff.
 ///
-/// When `prefilter_by_date` is set, traversal sorts by commit time so gix populates
-/// `info.commit_time` from the commit-graph when available, skipping out-of-window commits before
-/// object decoding while still walking every ancestor under clock skew.
+/// When `prefilter_dates` is `Some`, traversal sorts by commit time so gix populates
+/// `info.commit_time` from the commit-graph when available. The walk skips out-of-window commits
+/// before object decoding, and still visits every ancestor under clock skew.
 pub(super) fn select<'r>(
     repo: &'r gix::Repository,
     range: Option<&str>,
-    dates: DateWindow,
-    prefilter_by_date: bool,
+    prefilter_dates: Option<DateWindow>,
 ) -> Result<Selected<'r>> {
     let range = range.unwrap_or("HEAD");
     let (tips, hidden) = resolve_range(repo, range)?;
@@ -38,7 +37,7 @@ pub(super) fn select<'r>(
         .rev_walk(tips)
         .with_hidden(hidden)
         .with_commit_graph(commit_graph);
-    if prefilter_by_date {
+    if prefilter_dates.is_some() {
         // `ByCommitTime` traverses the whole range without stopping at an older parent, unlike
         // `ByCommitTimeCutoff`, so backdated commits cannot hide newer ancestors.
         platform = platform.sorting(Sorting::ByCommitTime(CommitTimeOrder::NewestFirst));
@@ -50,7 +49,9 @@ pub(super) fn select<'r>(
     let range = range.to_string();
     let iter = walk.filter_map(move |info| match info {
         Ok(info) => {
-            if prefilter_by_date && info.commit_time.is_some_and(|t| !dates.contains(t)) {
+            if let Some(dates) = prefilter_dates
+                && info.commit_time.is_some_and(|t| !dates.contains(t))
+            {
                 return None;
             }
             Some(Ok((info.id, None)))
