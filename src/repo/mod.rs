@@ -77,6 +77,7 @@ enum Numstat {
 type Selected<'r> = Box<dyn Iterator<Item = Result<(gix::ObjectId, Option<DiffStat>)>> + 'r>;
 
 /// The adapter that selects the commits of a Revision range.
+#[derive(Debug, PartialEq, Eq)]
 enum Revisions {
     Git,
     /// The jj workspace rooted at this path.
@@ -122,16 +123,12 @@ impl Repo {
     pub fn open(path: impl AsRef<Path>, vcs: Vcs) -> Result<Self> {
         let path = path.as_ref();
         let git_dir_set = std::env::var_os("GIT_DIR").is_some();
-        Ok(match jj_workspace_to_read(path, vcs, git_dir_set)? {
-            None => Self {
-                repo: git::open(path)?,
-                revisions: Revisions::Git,
-            },
-            Some(workspace) => Self {
-                repo: jj::open(&workspace)?,
-                revisions: Revisions::Jj(workspace),
-            },
-        })
+        let revisions = discover(path, vcs, git_dir_set)?;
+        let repo = match &revisions {
+            Revisions::Git => git::open(path)?,
+            Revisions::Jj(workspace) => jj::open(workspace)?,
+        };
+        Ok(Self { repo, revisions })
     }
 
     /// Read every commit in `range`: a git revision range, or a revset in a jj workspace. `None`
@@ -195,62 +192,168 @@ impl Repo {
     }
 }
 
-/// The jj workspace to read for `path`, or `None` to read it as a git repository. This looks for
-/// `.jj` and `.git` on disk.
+/// Choose the VCS adapter for `path` from `--vcs`, `GIT_DIR`, and `.jj`/`.git` markers on disk.
 ///
-/// [`Vcs::Auto`] picks git when `GIT_DIR` is set, as it is inside git hooks. Otherwise it picks the
-/// nearer of a jj workspace and a git repository, with jj for a colocated workspace. [`Vcs::Jj`]
-/// ignores `GIT_DIR` and any nearer git repository.
+/// [`Vcs::Auto`] picks git when `GIT_DIR` is set, as it is inside git hooks. Otherwise it picks
+/// the nearer of a jj workspace and a git repository, with jj winning for a colocated workspace.
+/// [`Vcs::Jj`] ignores `GIT_DIR` and any nearer git repository.
 ///
 /// # Errors
 ///
 /// Returns [`Error::NoJjWorkspace`] if [`Vcs::Jj`] finds no workspace.
-fn jj_workspace_to_read(path: &Path, vcs: Vcs, git_dir_set: bool) -> Result<Option<PathBuf>> {
+fn discover(path: &Path, vcs: Vcs, git_dir_set: bool) -> Result<Revisions> {
     match vcs {
-        Vcs::Git => Ok(None),
-        Vcs::Auto if git_dir_set => Ok(None),
-        Vcs::Auto => Ok(jj::find_workspace(path, true)),
-        Vcs::Jj => jj::find_workspace(path, false)
-            .map(Some)
+        Vcs::Git => Ok(Revisions::Git),
+        Vcs::Auto if git_dir_set => Ok(Revisions::Git),
+        Vcs::Auto => Ok(discover_auto(path)),
+        Vcs::Jj => find_jj_workspace(path)
+            .map(Revisions::Jj)
             .ok_or_else(|| Error::NoJjWorkspace {
                 path: std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
             }),
     }
 }
 
+/// Walk ancestors of `path` to choose jj or git automatically.
+///
+/// A colocated directory holds both `.jj` and `.git` and chooses jj. A nearer `.git` file or
+/// directory stops the search and chooses git.
+fn discover_auto(path: &Path) -> Revisions {
+    let Ok(path) = path.canonicalize() else {
+        return Revisions::Git;
+    };
+    for dir in path.ancestors() {
+        if dir.join(".jj").is_dir() {
+            return Revisions::Jj(dir.to_path_buf());
+        }
+        if dir.join(".git").exists() {
+            return Revisions::Git;
+        }
+    }
+    Revisions::Git
+}
+
+/// Return the nearest ancestor of `path` that holds a `.jj` directory.
+fn find_jj_workspace(path: &Path) -> Option<PathBuf> {
+    let path = path.canonicalize().ok()?;
+    path.ancestors()
+        .find(|dir| dir.join(".jj").is_dir())
+        .map(Path::to_path_buf)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Vcs, jj_workspace_to_read};
+    use hegel::generators;
 
-    /// Every `--vcs` choice, with and without `GIT_DIR`, from a colocated workspace and from a git
-    /// repository nested in it. `GIT_DIR` steers only `auto`, and forced jj ignores the nearer git
-    /// repository.
+    use super::{Revisions, Vcs, discover};
+    use crate::error::Error;
+
+    /// Every `--vcs` choice, with and without `GIT_DIR`, across a colocated workspace, a nested
+    /// git directory, a nested `.git` file, and a plain `.jj` file. `GIT_DIR` steers only `auto`,
+    /// and forced jj ignores nearer git repositories.
     #[test]
     fn backend_choice_follows_vcs_and_git_dir() {
         let root = tempfile::tempdir().unwrap();
         let ws = root.path().join("ws");
         std::fs::create_dir_all(ws.join(".jj")).unwrap();
         std::fs::create_dir(ws.join(".git")).unwrap();
-        let nested = ws.join("nested");
-        std::fs::create_dir_all(nested.join(".git")).unwrap();
+        let nested_dir = ws.join("nested_dir");
+        std::fs::create_dir_all(nested_dir.join(".git")).unwrap();
+        let nested_file = ws.join("nested_file");
+        std::fs::create_dir_all(&nested_file).unwrap();
+        std::fs::write(nested_file.join(".git"), "gitdir: elsewhere\n").unwrap();
+        let fake_jj = ws.join("fake_jj");
+        std::fs::create_dir_all(&fake_jj).unwrap();
+        std::fs::write(fake_jj.join(".jj"), "not a directory\n").unwrap();
         let ws = ws.canonicalize().unwrap();
 
         let cases = [
-            (&ws, Vcs::Auto, false, Some(&ws)),
-            (&ws, Vcs::Auto, true, None),
-            (&ws, Vcs::Git, false, None),
-            (&ws, Vcs::Jj, true, Some(&ws)),
-            (&nested, Vcs::Auto, false, None),
-            (&nested, Vcs::Auto, true, None),
-            (&nested, Vcs::Jj, false, Some(&ws)),
+            (&ws, Vcs::Auto, false, Revisions::Jj(ws.clone())),
+            (&ws, Vcs::Auto, true, Revisions::Git),
+            (&ws, Vcs::Git, false, Revisions::Git),
+            (&ws, Vcs::Jj, true, Revisions::Jj(ws.clone())),
+            (&nested_dir, Vcs::Auto, false, Revisions::Git),
+            (&nested_dir, Vcs::Auto, true, Revisions::Git),
+            (&nested_dir, Vcs::Jj, false, Revisions::Jj(ws.clone())),
+            (&nested_file, Vcs::Auto, false, Revisions::Git),
+            (&nested_file, Vcs::Jj, false, Revisions::Jj(ws.clone())),
+            (&fake_jj, Vcs::Auto, false, Revisions::Jj(ws.clone())),
         ];
         for (path, vcs, git_dir_set, want) in cases {
-            let got = jj_workspace_to_read(path, vcs, git_dir_set).unwrap();
-            assert_eq!(
-                got.as_ref(),
-                want,
-                "{path:?} {vcs:?} git_dir_set={git_dir_set}"
-            );
+            let got = discover(path, vcs, git_dir_set).unwrap();
+            assert_eq!(got, want, "{path:?} {vcs:?} git_dir_set={git_dir_set}");
+        }
+    }
+
+    /// VCS discovery respects `--vcs`, `GIT_DIR`, colocated workspaces, nested git repositories
+    /// (directory or file), and forced jj across arbitrary nested directory layouts.
+    // Each case creates up to 15 directories and files. 100 cases cover the 6 distinct marker sets
+    // per level across all 3 `Vcs` modes and both `GIT_DIR` states while staying under a second.
+    #[hegel::test(test_cases = 100)]
+    fn vcs_discovery_follows_markers_vcs_and_git_dir(tc: hegel::TestCase) {
+        const VCS: [Vcs; 3] = [Vcs::Auto, Vcs::Git, Vcs::Jj];
+        // One marker set per nested directory, outermost first. Bit 0 adds a `.jj` directory, bit 1
+        // adds a `.git` entry, and bit 2 makes that `.git` a file instead of a directory.
+        let levels = tc.draw(
+            generators::vecs(generators::integers::<u8>().max_value(7))
+                .min_size(1)
+                .max_size(5),
+        );
+        let vcs = tc.draw(generators::sampled_from(VCS.as_slice()));
+        let git_dir_set = tc.draw(generators::booleans());
+
+        let root = tempfile::tempdir().unwrap();
+        let mut dir = root.path().to_path_buf();
+        let mut dirs = Vec::new();
+        for (i, &markers) in levels.iter().enumerate() {
+            dir.push(format!("l{i}"));
+            std::fs::create_dir(&dir).unwrap();
+            if markers & 1 != 0 {
+                std::fs::create_dir(dir.join(".jj")).unwrap();
+            }
+            if markers & 2 != 0 {
+                if markers & 4 != 0 {
+                    std::fs::write(dir.join(".git"), "gitdir: elsewhere\n").unwrap();
+                } else {
+                    std::fs::create_dir(dir.join(".git")).unwrap();
+                }
+            }
+            dirs.push(dir.canonicalize().unwrap());
+        }
+
+        // `Some` when the temporary tree or flags decide the adapter; `None` when upward search
+        // escapes above the temporary directory.
+        let decided = match vcs {
+            Vcs::Git => Some(Revisions::Git),
+            Vcs::Auto if git_dir_set => Some(Revisions::Git),
+            Vcs::Auto => levels.iter().zip(&dirs).rev().find_map(|(&markers, d)| {
+                if markers & 1 != 0 {
+                    Some(Revisions::Jj(d.clone()))
+                } else if markers & 2 != 0 {
+                    Some(Revisions::Git)
+                } else {
+                    None
+                }
+            }),
+            Vcs::Jj => levels
+                .iter()
+                .zip(&dirs)
+                .rev()
+                .find_map(|(&markers, d)| (markers & 1 != 0).then(|| Revisions::Jj(d.clone()))),
+        };
+
+        let found = discover(&dir, vcs, git_dir_set);
+        match decided {
+            Some(expected) => assert_eq!(found.unwrap(), expected),
+            // Host directories above the temporary directory may contain a `.jj` workspace.
+            // Any discovered workspace must live outside our temporary tree.
+            None => match (vcs, found) {
+                (Vcs::Auto, Ok(Revisions::Git)) | (Vcs::Jj, Err(Error::NoJjWorkspace { .. })) => {}
+                (Vcs::Auto | Vcs::Jj, Ok(Revisions::Jj(found_dir))) => {
+                    assert!(!found_dir.starts_with(&dirs[0]), "found {found_dir:?}");
+                }
+                (_, other) => panic!("unexpected discovery result for {vcs:?}: {other:?}"),
+            },
         }
     }
 }
