@@ -10,9 +10,9 @@ use gix::diff::tree_with_rewrites::ChangeRef;
 use gix::object::tree::EntryKind;
 use gix::objs::FindExt as _;
 
-use super::{Numstat, OBJECT_CACHE_BYTES};
+use super::{DiffJob, OBJECT_CACHE_BYTES};
 use crate::error::{Error, Result, Source};
-use crate::model::DiffStat;
+use crate::model::{Counts, DiffStat};
 
 /// Precompute rename-tracking options from `repo`'s git configuration once before diffing starts.
 pub(super) fn options(repo: &gix::Repository) -> Result<gix::diff::tree_with_rewrites::Options> {
@@ -30,84 +30,73 @@ pub(super) fn options(repo: &gix::Repository) -> Result<gix::diff::tree_with_rew
     })
 }
 
-/// Compute the numstat for every entry in `items`, preserving walk order.
+/// Compute the numstat for every entry in `jobs` and fold directly into per-Author counts across
+/// rayon threads.
 ///
-/// Runs across the current rayon pool with at most one [`Worker`] per thread, created lazily only
-/// when a thread claims a commit that needs diffing. Workers claim contiguous walk-order chunks so
-/// adjacent commits reuse parent and child trees from each thread's object cache.
-pub(super) fn compute_all(
+/// Runs across the current rayon pool with at most one [`Worker`] and one per-Author count table
+/// per active thread, created lazily only when a thread claims a chunk. Workers claim contiguous
+/// walk-order chunks so adjacent commits reuse parent and child trees from each thread's object
+/// cache.
+pub(super) fn fold_all(
     repo: &gix::ThreadSafeRepository,
     cache: &gix::diff::blob::Platform,
     options: &gix::diff::tree_with_rewrites::Options,
-    items: &[Numstat],
-) -> Result<Vec<DiffStat>> {
+    jobs: &[DiffJob],
+    num_authors: usize,
+) -> Result<Vec<Counts>> {
     // 64 commits per chunk keeps adjacent parent and child trees hot in each worker's cache.
     // Targeting 4 chunks per thread keeps smaller histories balanced across cores.
     const MAX_CHUNK: usize = 64;
     const CHUNKS_PER_THREAD: usize = 4;
-    type Chunk = (usize, Vec<DiffStat>);
 
-    if items.is_empty() {
-        return Ok(Vec::new());
+    if jobs.is_empty() {
+        return Ok(vec![Counts::default(); num_authors]);
     }
     let threads = rayon::current_num_threads().max(1);
-    let chunk_size = (items.len() / threads.saturating_mul(CHUNKS_PER_THREAD)).clamp(1, MAX_CHUNK);
+    let chunk_size = (jobs.len() / threads.saturating_mul(CHUNKS_PER_THREAD)).clamp(1, MAX_CHUNK);
 
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
-    let per_thread: Vec<Result<Vec<Chunk>>> = rayon::broadcast(|_| {
+    let per_thread: Vec<Result<Option<Vec<Counts>>>> = rayon::broadcast(|_| {
         let mut worker: Option<Worker> = None;
-        let mut chunks = Vec::new();
+        let mut counts: Option<Vec<Counts>> = None;
         while !failed.load(Ordering::Relaxed) {
-            if next.load(Ordering::Relaxed) >= items.len() {
+            if next.load(Ordering::Relaxed) >= jobs.len() {
                 break;
             }
             let start = next.fetch_add(chunk_size, Ordering::Relaxed);
-            if start >= items.len() {
+            if start >= jobs.len() {
                 break;
             }
-            let end = (start + chunk_size).min(items.len());
-            let mut diffs = Vec::with_capacity(end - start);
-            for &item in &items[start..end] {
+            let end = (start + chunk_size).min(jobs.len());
+            let worker =
+                worker.get_or_insert_with(|| Worker::new(repo.to_thread_local(), cache, options));
+            let counts = counts.get_or_insert_with(|| vec![Counts::default(); num_authors]);
+            for &job in &jobs[start..end] {
                 if failed.load(Ordering::Relaxed) {
-                    return Ok(Vec::new());
+                    return Ok(None);
                 }
-                let diff = match item {
-                    Numstat::Known(diff) => diff,
-                    Numstat::Diff {
-                        id,
-                        tree,
-                        base_tree,
-                    } => {
-                        let worker = worker.get_or_insert_with(|| {
-                            Worker::new(repo.to_thread_local(), cache, options)
-                        });
-                        match worker.diff(id, tree, base_tree) {
-                            Ok(diff) => diff,
-                            Err(err) => {
-                                failed.store(true, Ordering::Relaxed);
-                                return Err(err);
-                            }
-                        }
+                match worker.diff(job.id, job.tree, job.base_tree) {
+                    Ok(diff) => counts[job.author as usize].add_commit(diff),
+                    Err(err) => {
+                        failed.store(true, Ordering::Relaxed);
+                        return Err(err);
                     }
-                };
-                diffs.push(diff);
+                }
             }
-            chunks.push((start, diffs));
         }
-        Ok(chunks)
+        Ok(counts)
     });
 
-    let mut all_chunks = Vec::new();
-    for thread_chunks in per_thread {
-        all_chunks.extend(thread_chunks?);
+    let mut merged = vec![Counts::default(); num_authors];
+    for thread_counts in per_thread {
+        if let Some(part) = thread_counts? {
+            for (total, added) in merged.iter_mut().zip(part) {
+                total.add_counts(added);
+            }
+        }
     }
-    all_chunks.sort_unstable_by_key(|(start, _)| *start);
-    let mut ordered = Vec::with_capacity(items.len());
-    for (_, diffs) in all_chunks {
-        ordered.extend(diffs);
-    }
-    Ok(ordered)
+    Ok(merged)
 }
 
 /// Per-rayon-thread state: a thread-local repository, diff resource caches, tree-diff state, root

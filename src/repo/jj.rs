@@ -49,7 +49,7 @@ pub(super) fn select(workspace: &Path, revset: Option<&str>) -> Result<Selected<
             LOG_TEMPLATE,
         ],
     )?;
-    Ok(Box::new(parse_log(&out)?.into_iter().map(Ok)))
+    Ok(Selected::Collected(parse_log(&out)?))
 }
 
 /// Parse the output of `jj log` with [`LOG_TEMPLATE`]: each commit in order, with jj's numstat
@@ -261,20 +261,19 @@ mod tests {
         f.jj(&["new", "-m", "resolve"]);
         f.write("a.txt", "resolved\n");
 
-        let merge: Vec<_> = select(&f.ws, Some("subject(\"merge\")"))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+        let super::Selected::Collected(merge) = select(&f.ws, Some("subject(\"merge\")")).unwrap()
+        else {
+            panic!("jj::select should return collected commits");
+        };
         assert_eq!(merge.len(), 1);
         assert_eq!(
             merge[0].1, None,
             "non-boundary merge should not emit a diff"
         );
 
-        let child: Vec<_> = select(&f.ws, Some("@"))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+        let super::Selected::Collected(child) = select(&f.ws, Some("@")).unwrap() else {
+            panic!("jj::select should return collected commits");
+        };
         assert_eq!(child.len(), 1);
         assert!(
             child[0].1.is_some(),

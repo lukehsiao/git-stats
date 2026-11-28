@@ -1,16 +1,15 @@
 use gix::date::ZonedDateTime;
-use regex::Regex;
+use regex::RegexSet;
 
 use crate::error::{Error, Result};
-use crate::model::CommitMeta;
+use crate::model::DateWindow;
 
 /// Which commits count toward the stats table: those by a matching author, committed inside a date
 /// window. Mirrors `git log --author/--since/--until`.
 #[derive(Debug, Clone)]
 pub struct CommitFilter {
-    authors: Vec<Regex>,
-    since: Option<i64>,
-    until: Option<i64>,
+    authors: Option<RegexSet>,
+    dates: DateWindow,
 }
 
 impl CommitFilter {
@@ -30,27 +29,50 @@ impl CommitFilter {
     ) -> Result<Self> {
         let since = since.map(|s| parse_date(s, now)).transpose()?;
         let until = until.map(|u| parse_date(u, now)).transpose()?;
+        let authors = if authors.is_empty() {
+            None
+        } else {
+            Some(RegexSet::new(authors)?)
+        };
         Ok(Self {
-            authors: authors
-                .iter()
-                .map(|p| Regex::new(p).map_err(Error::from))
-                .collect::<Result<_>>()?,
-            since,
-            until,
+            authors,
+            dates: DateWindow { since, until },
         })
     }
 
-    /// Whether `meta` counts: its author's identity matches at least one pattern (or there are
-    /// none), and its committer time lies within the window.
+    /// The parsed inclusive committer-timestamp window.
     #[must_use]
-    pub fn keeps(&self, meta: &CommitMeta) -> bool {
-        let author_ok = self.authors.is_empty() || {
-            let ident = meta.author.ident();
-            self.authors.iter().any(|re| re.is_match(&ident))
+    pub fn dates(&self) -> DateWindow {
+        self.dates
+    }
+
+    /// Whether at least one `--author` pattern was compiled.
+    #[must_use]
+    pub fn has_author_filter(&self) -> bool {
+        self.authors.is_some()
+    }
+
+    /// Whether the Author identity `Name <email>` matches at least one compiled pattern, or
+    /// unconditionally `true` when no `--author` patterns are set.
+    #[must_use]
+    pub fn matches_author(&self, name: &str, email: &str) -> bool {
+        let Some(authors) = &self.authors else {
+            return true;
         };
-        author_ok
-            && self.since.is_none_or(|s| meta.time_seconds >= s)
-            && self.until.is_none_or(|u| meta.time_seconds <= u)
+        // Three extra bytes hold the space and angle brackets around the email.
+        let mut ident = String::with_capacity(name.len() + email.len() + 3);
+        ident.push_str(name);
+        ident.push_str(" <");
+        ident.push_str(email);
+        ident.push('>');
+        authors.is_match(&ident)
+    }
+
+    /// Whether a commit with Author `(name, email)` and committer timestamp `time_seconds` counts.
+    /// Evaluates the date window before formatting or matching the Author identity.
+    #[must_use]
+    pub fn keeps(&self, name: &str, email: &str, time_seconds: i64) -> bool {
+        self.dates.contains(time_seconds) && self.matches_author(name, email)
     }
 }
 
@@ -67,7 +89,7 @@ fn parse_date(input: &str, now: &ZonedDateTime) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Contributor;
+    use crate::model::DateWindow;
     use hegel::generators;
 
     /// An arbitrary but fixed `now`. Its odd offset makes a test that depends on the time zone by
@@ -79,40 +101,34 @@ mod tests {
     /// Multi-word names exercise filtering against idents that contain spaces. Some begin with "a",
     /// so the `^a` pattern keeps a mix.
     #[hegel::composite]
-    fn commit_meta(tc: &hegel::TestCase) -> CommitMeta {
+    fn commit_fields(tc: &hegel::TestCase) -> (String, String, i64) {
         const NAMES: [&str; 4] = ["ada lovelace", "amy pond", "bob ross", "carol kane"];
         let name = tc.draw(generators::sampled_from(NAMES.as_slice()));
-        CommitMeta {
-            author: Contributor {
-                name: name.to_string(),
-                email: format!("{name}@example.com"),
-            },
-            time_seconds: tc.draw(generators::integers::<i64>()),
-        }
+        (
+            name.to_string(),
+            format!("{name}@example.com"),
+            tc.draw(generators::integers::<i64>()),
+        )
     }
 
-    fn committed_at(time_seconds: i64) -> CommitMeta {
-        CommitMeta {
-            author: Contributor {
-                name: "Ada".to_string(),
-                email: "ada@x".to_string(),
-            },
-            time_seconds,
-        }
-    }
-
-    /// A commit is kept exactly when its committer time lies in `[since, until]`.
+    /// A commit is kept exactly when its committer time lies in `[since, until]`, and `dates()`
+    /// exposes the parsed `DateWindow`.
     #[hegel::test]
     fn date_window_membership(tc: hegel::TestCase) {
-        let meta = tc.draw(commit_meta());
+        let (name, email, time) = tc.draw(commit_fields());
         let since = tc.draw(generators::optional(generators::integers::<i64>()));
         let until = tc.draw(generators::optional(generators::integers::<i64>()));
-        let want = since.is_none_or(|s| meta.time_seconds >= s)
-            && until.is_none_or(|u| meta.time_seconds <= u);
+        let want_window = DateWindow { since, until };
         let since = since.map(|s| format!("@{s}"));
         let until = until.map(|u| format!("@{u}"));
         let filter = CommitFilter::new(&[], since.as_deref(), until.as_deref(), &now()).unwrap();
-        assert_eq!(filter.keeps(&meta), want);
+        assert_eq!(filter.dates(), want_window);
+        assert!(!filter.has_author_filter());
+        assert!(filter.matches_author(&name, &email));
+        assert_eq!(
+            filter.keeps(&name, &email, time),
+            want_window.contains(time)
+        );
     }
 
     /// A relative date counts back from `now`, to the second.
@@ -121,20 +137,32 @@ mod tests {
         let now = now();
         let day_ago = now.timestamp().as_second() - 24 * 60 * 60;
         let filter = CommitFilter::new(&[], Some("1 day ago"), None, &now).unwrap();
-        assert!(filter.keeps(&committed_at(day_ago)));
-        assert!(!filter.keeps(&committed_at(day_ago - 1)));
+        assert!(filter.keeps("Ada", "ada@x", day_ago));
+        assert!(!filter.keeps("Ada", "ada@x", day_ago - 1));
     }
 
     /// With several patterns, a commit is kept when its whole `Name <email>` identity matches any
-    /// one of them.
+    /// one of them and its timestamp lies in the date window.
     #[hegel::test]
     fn author_filter_matches_any_pattern_against_the_ident(tc: hegel::TestCase) {
-        let meta = tc.draw(commit_meta());
+        let (name, email, time) = tc.draw(commit_fields());
+        let since = tc.draw(generators::optional(generators::integers::<i64>()));
+        let until = tc.draw(generators::optional(generators::integers::<i64>()));
         let patterns = ["^a".to_string(), "ross@".to_string()];
-        let filter = CommitFilter::new(&patterns, None, None, &now()).unwrap();
-        let name = meta.author.name.as_str();
-        let want = name.starts_with('a') || name == "bob ross";
-        assert_eq!(filter.keeps(&meta), want);
+        let since_str = since.map(|s| format!("@{s}"));
+        let until_str = until.map(|u| format!("@{u}"));
+        let filter = CommitFilter::new(
+            &patterns,
+            since_str.as_deref(),
+            until_str.as_deref(),
+            &now(),
+        )
+        .unwrap();
+        let author_want = name.starts_with('a') || name == "bob ross";
+        let date_want = DateWindow { since, until }.contains(time);
+        assert!(filter.has_author_filter());
+        assert_eq!(filter.matches_author(&name, &email), author_want);
+        assert_eq!(filter.keeps(&name, &email, time), date_want && author_want);
     }
 
     #[test]

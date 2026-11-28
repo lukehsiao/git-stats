@@ -18,8 +18,8 @@ use git_stats::app;
 use git_stats::cli::Cli;
 use git_stats::error::Result;
 use git_stats::logic::table::{AuthorRow, Counts, Report, Review};
-use git_stats::model::{CommitMeta, DiffStat};
-use git_stats::repo::{Repo, Vcs};
+use git_stats::model::DiffStat;
+use git_stats::repo::{Commits, Query, Repo, Vcs};
 
 /// An arbitrary but fixed `now` for relative dates. Its odd offset makes a test that depends on the
 /// time zone by accident stand out.
@@ -37,21 +37,26 @@ pub fn report(repo: &Repo, args: &[&str]) -> Report {
     run(repo, args).unwrap()
 }
 
-/// Every commit in `range`, all kept, each with its numstat.
-pub fn read(repo: &Repo, range: Option<&str>) -> Vec<(CommitMeta, DiffStat)> {
-    repo.read(range, |_| true, false).unwrap().kept
+/// Fold every commit in `range`, all kept, with `--email` off and no reviews.
+pub fn read(repo: &Repo, range: Option<&str>) -> Commits {
+    repo.read(&Query {
+        range,
+        ..Query::default()
+    })
+    .unwrap()
 }
 
-/// How many `commits` there are, and their numstats summed.
-pub fn sum(commits: &[(CommitMeta, DiffStat)]) -> (usize, DiffStat) {
-    let total = commits
-        .iter()
-        .fold(DiffStat::default(), |t, (_, d)| DiffStat {
-            insertions: t.insertions + d.insertions,
-            deletions: t.deletions + d.deletions,
-            files: t.files + d.files,
-        });
-    (commits.len(), total)
+/// How many commits were folded in `commits`, and their numstats summed.
+pub fn sum(commits: &Commits) -> (u64, DiffStat) {
+    let total = commits.stats.total();
+    (
+        total.commits,
+        DiffStat {
+            insertions: total.insertions,
+            deletions: total.deletions,
+            files: total.files,
+        },
+    )
 }
 
 /// The stats table's Author rows, or none without a stats table.

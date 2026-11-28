@@ -180,7 +180,7 @@ mod tests {
 
     use super::report;
     use crate::logic::table::{Column, Report, Review, StatsTable, stats_table};
-    use crate::model::{CommitMeta, Contributor, DiffStat};
+    use crate::model::{DiffStat, StatsAccumulator};
 
     /// Turn yansi's styling on or off until the guard drops. The switch is global, and `cargo
     /// test` runs tests on parallel threads, so each test holds this lock while it renders.
@@ -214,21 +214,11 @@ mod tests {
     /// The stats table of one commit per `(author name, diff)`. The Authors have no email, so an
     /// empty name gives an empty Author cell.
     fn table_of(commits: &[(&str, DiffStat)]) -> Option<StatsTable> {
-        let commits: Vec<(CommitMeta, DiffStat)> = commits
-            .iter()
-            .map(|&(name, diff)| {
-                let author = Contributor {
-                    name: name.to_string(),
-                    email: String::new(),
-                };
-                let meta = CommitMeta {
-                    author,
-                    time_seconds: 0,
-                };
-                (meta, diff)
-            })
-            .collect();
-        stats_table(&commits, false, Column::Commits, false)
+        let mut stats = StatsAccumulator::new();
+        for &(name, diff) in commits {
+            stats.add(name, "", false, diff);
+        }
+        stats_table(stats, Column::Commits, false)
     }
 
     fn diff(files: u64, insertions: u64, deletions: u64) -> DiffStat {

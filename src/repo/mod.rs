@@ -11,13 +11,12 @@ mod diff;
 mod git;
 mod jj;
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
 
 use crate::error::{Error, Result};
-use crate::model::{CommitMeta, Contributor, DiffStat};
+use crate::model::{DateWindow, DiffStat, ReviewsAccumulator, StatsAccumulator};
 
 /// The object cache each thread-local repository gets, so the trees and blobs a commit's walk and
 /// diff read repeatedly come from memory instead of the pack. 8 MiB comfortably holds a commit's
@@ -35,62 +34,59 @@ pub enum Vcs {
     Jj,
 }
 
-/// What [`Repo::read`] finds in a Revision range.
-#[derive(Debug)]
+/// Predicate matching a mailmap-resolved Author's `(name, email)`.
+pub type AuthorMatcher<'a> = &'a (dyn Fn(&str, &str) -> bool + Sync);
+
+/// What [`Repo::read`] queries and how it groups Contributors.
+#[derive(Default)]
+pub struct Query<'a> {
+    /// A git revision range or jj revset. `None` means `HEAD` for git and `::@` for jj.
+    pub range: Option<&'a str>,
+    /// Inclusive committer-timestamp window for Author stats.
+    pub dates: DateWindow,
+    /// Optional predicate matching a mailmap-resolved Author `(name, email)`. `None` accepts
+    /// every Author.
+    pub author: Option<AuthorMatcher<'a>>,
+    /// Whether Contributor keys include `<email>`.
+    pub email: bool,
+    /// Whether to parse and fold Reviewer trailers across every commit in the range.
+    pub reviews: bool,
+}
+
+/// What [`Repo::read`] folds from a Revision range.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Commits {
-    /// The commits that `keep` accepted, each with its numstat, in walk order.
-    pub kept: Vec<(CommitMeta, DiffStat)>,
-    /// The Reviewers of every commit in the range, kept or not, one list per commit in walk order.
-    /// `None` unless they were requested.
-    pub reviewers: Option<Vec<Vec<Contributor>>>,
-    /// Whether any commit in the range, kept or not, is at the shallow boundary, so that older
+    /// Folded per-Author commit and line counts for commits accepted by the query.
+    pub stats: StatsAccumulator,
+    /// Folded per-Reviewer commit counts across every commit in the range, accepted or not.
+    /// `None` unless `Query::reviews` was set.
+    pub reviews: Option<ReviewsAccumulator>,
+    /// Whether any commit in the range, accepted or not, is at the shallow boundary, so that older
     /// history the range would cover is missing.
     pub reached_shallow_boundary: bool,
 }
 
-/// A commit as the walk reads it: its IDs, metadata, Reviewers (empty unless requested), how to
-/// get its numstat, and whether it is at the shallow boundary.
-struct WalkedCommit {
+/// One resolved tree-diff work item handed from commit reading to Phase 2 diff folding.
+#[derive(Clone, Copy)]
+struct DiffJob {
+    /// Interned Author index into the per-thread count table.
+    author: u32,
+    /// Kept only so errors name the offending commit.
     id: gix::ObjectId,
     tree: gix::ObjectId,
-    meta: CommitMeta,
-    reviewers: Vec<Contributor>,
-    numstat: WalkedNumstat,
-    at_shallow_boundary: bool,
+    /// `None` diffs against the empty tree (root commits and shallow boundary commits).
+    base_tree: Option<gix::ObjectId>,
 }
 
-/// How commit reading plans a commit's numstat before walked parent tree IDs are resolved.
-#[derive(Clone, Copy)]
-enum WalkedNumstat {
-    /// Diff `tree` against the tree of commit `base`, or against the empty tree without a `base`.
-    /// `id` is kept only so errors name the offending commit.
-    Diff {
-        id: gix::ObjectId,
-        tree: gix::ObjectId,
-        base: Option<gix::ObjectId>,
+/// The commits an adapter selects: either already collected for parallel decoding, or a streaming
+/// git walk that decodes in parallel when backed by a commit-graph and sequentially otherwise.
+enum Selected<'r> {
+    Collected(Vec<(gix::ObjectId, Option<DiffStat>)>),
+    GitWalk {
+        iter: Box<dyn Iterator<Item = Result<(gix::ObjectId, Option<DiffStat>)>> + 'r>,
+        parallel: bool,
     },
-    /// The numstat is already known. A merge contributes nothing, matching `git log --numstat`, and
-    /// jj computes the numstat where a conflict makes the git trees meaningless.
-    Known(DiffStat),
 }
-
-/// How a diff worker obtains a commit's numstat once parent tree IDs are resolved.
-#[derive(Clone, Copy)]
-enum Numstat {
-    /// Diff `tree` against `base_tree`, or against the empty tree without a `base_tree`: for a root
-    /// commit, and for a commit at the shallow boundary, whose parents are missing from the object
-    /// database. `id` is kept only so errors name the offending commit.
-    Diff {
-        id: gix::ObjectId,
-        tree: gix::ObjectId,
-        base_tree: Option<gix::ObjectId>,
-    },
-    Known(DiffStat),
-}
-
-/// The commits an adapter selects, in walk order, each with its numstat when the adapter already
-/// knows it.
-type Selected<'r> = Box<dyn Iterator<Item = Result<(gix::ObjectId, Option<DiffStat>)>> + 'r>;
 
 /// The adapter that selects the commits of a Revision range.
 #[derive(Debug, PartialEq, Eq)]
@@ -101,9 +97,15 @@ enum Revisions {
 }
 
 impl Revisions {
-    fn select<'r>(&self, repo: &'r gix::Repository, range: Option<&str>) -> Result<Selected<'r>> {
+    fn select<'r>(
+        &self,
+        repo: &'r gix::Repository,
+        range: Option<&str>,
+        dates: DateWindow,
+        prefilter_by_date: bool,
+    ) -> Result<Selected<'r>> {
         match self {
-            Self::Git => git::select(repo, range),
+            Self::Git => git::select(repo, range, dates, prefilter_by_date),
             Self::Jj(workspace) => jj::select(workspace, range),
         }
     }
@@ -147,71 +149,95 @@ impl Repo {
         Ok(Self { repo, revisions })
     }
 
-    /// Read every commit in `range`: a git revision range, or a revset in a jj workspace. `None`
-    /// means `HEAD` for git and `::@` for jj. Only the commits that `keep` accepts get a numstat,
-    /// since diffing is the costly step. Merge commits contribute nothing, matching
-    /// `git log --numstat`'s default, except at the shallow boundary, where a merge counts its
-    /// whole tree.
+    /// Read and fold every commit described by `query`.
     ///
-    /// Reviewers are read only with `reviews`, since they feed only the reviews table and decoding
-    /// every commit message is costly on large histories. They cover every commit in the range,
-    /// whatever `keep` says.
+    /// Only commits matching `query.dates` and `query.author` get a numstat, since diffing is the
+    /// costly step. Merge commits contribute nothing, matching `git log --numstat`'s default,
+    /// except at the shallow boundary, where a merge counts its whole tree.
+    ///
+    /// Reviewers are parsed only when `query.reviews` is set, and cover every commit in the range
+    /// regardless of date or author filters.
     ///
     /// # Errors
     ///
     /// Returns an error if the range cannot be resolved, a commit object cannot be read, or a
     /// commit's tree or its parent's tree cannot be diffed.
-    pub fn read(
-        &self,
-        range: Option<&str>,
-        mut keep: impl FnMut(&CommitMeta) -> bool,
-        reviews: bool,
-    ) -> Result<Commits> {
-        // The walk's repository and its object cache drop here, before each diff worker opens its
-        // own.
-        let (cache, options, kept_meta, kept_numstats, reviewers, reached_shallow_boundary) = {
+    pub fn read(&self, query: &Query<'_>) -> Result<Commits> {
+        enum Plan {
+            Parallel(Vec<(gix::ObjectId, Option<DiffStat>)>),
+            Sequential(commits::Phase1),
+        }
+
+        // The walk repository and its object cache drop at the end of this block, before parallel
+        // commit decoding or diff workers open their own thread-local repositories.
+        let (cache, options, mailmap, shallow, plan) = {
             let mut repo = self.repo.to_thread_local();
-            // The metadata read then reuses the commits that the traversal already decoded.
+            // An unreadable shallow file degrades to "not shallow", so a boundary commit then
+            // surfaces its missing parent as a read error when its numstat is computed.
+            let shallow = repo.shallow_commits().ok().flatten();
+            let prefilter_by_date =
+                !query.dates.is_unbounded() && !query.reviews && shallow.is_none();
+            // The sequential path reuses the commits that `rev_walk` already decoded.
             repo.object_cache_size_if_unset(OBJECT_CACHE_BYTES);
-            let selected = self.revisions.select(&repo, range)?;
+            let selected =
+                self.revisions
+                    .select(&repo, query.range, query.dates, prefilter_by_date)?;
             // A bad index, `.gitattributes`, or rename config should fail before the walk, which
             // can take minutes, but after a bad range, which is the likelier mistake. Each diff
             // worker clones the cache and options.
             let cache = self.revisions.diff_cache(&repo)?;
             let options = diff::options(&repo)?;
-            let mut reviewers = reviews.then(Vec::new);
-            let mut kept_meta = Vec::new();
-            let mut kept_pending = Vec::new();
-            let mut tree_ids = HashMap::new();
-            let mut reached_shallow_boundary = false;
-            for commit in commits::read(&repo, selected, reviews) {
-                let commit = commit?;
-                tree_ids.insert(commit.id, commit.tree);
-                reached_shallow_boundary |= commit.at_shallow_boundary;
-                if let Some(all) = &mut reviewers {
-                    all.push(commit.reviewers);
-                }
-                if keep(&commit.meta) {
-                    kept_meta.push(commit.meta);
-                    kept_pending.push(commit.numstat);
-                }
-            }
-            let kept_numstats = commits::resolve_base_trees(&repo, kept_pending, &mut tree_ids)?;
-            (
-                cache,
-                options,
-                kept_meta,
-                kept_numstats,
-                reviewers,
-                reached_shallow_boundary,
-            )
+            let mailmap = repo.open_mailmap();
+
+            let plan = match selected {
+                Selected::Collected(items) => Plan::Parallel(items),
+                Selected::GitWalk {
+                    iter,
+                    parallel: true,
+                } => Plan::Parallel(iter.collect::<Result<_>>()?),
+                Selected::GitWalk {
+                    iter,
+                    parallel: false,
+                } => Plan::Sequential(commits::read_sequential(
+                    &repo,
+                    iter,
+                    &mailmap,
+                    shallow.as_ref(),
+                    query,
+                )?),
+            };
+            (cache, options, mailmap, shallow, plan)
         };
-        let stats = diff::compute_all(&self.repo, &cache, &options, &kept_numstats)?;
-        let kept = kept_meta.into_iter().zip(stats).collect();
+
+        let phase1 = match plan {
+            Plan::Sequential(phase1) => phase1,
+            Plan::Parallel(items) => {
+                commits::read_parallel(&self.repo, &items, &mailmap, shallow.as_ref(), query)?
+            }
+        };
+
+        let mut counts = phase1.known_counts;
+        if !phase1.jobs.is_empty() {
+            let diffed = diff::fold_all(
+                &self.repo,
+                &cache,
+                &options,
+                &phase1.jobs,
+                phase1.author_keys.len(),
+            )?;
+            for (total, added) in counts.iter_mut().zip(diffed) {
+                total.add_counts(added);
+            }
+        }
+
+        let mut stats = StatsAccumulator::new();
+        for (key, author_counts) in phase1.author_keys.into_iter().zip(counts) {
+            stats.add_key_counts(key, author_counts);
+        }
         Ok(Commits {
-            kept,
-            reviewers,
-            reached_shallow_boundary,
+            stats,
+            reviews: phase1.reviews,
+            reached_shallow_boundary: phase1.reached_shallow_boundary,
         })
     }
 }

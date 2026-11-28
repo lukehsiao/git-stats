@@ -3,8 +3,8 @@
 
 mod common;
 
-use git_stats::model::{Contributor, DiffStat};
-use git_stats::repo::Repo;
+use git_stats::model::{Counts, DiffStat};
+use git_stats::repo::{AuthorMatcher, Query, Repo};
 use gix::ObjectId;
 use tempfile::TempDir;
 
@@ -14,16 +14,9 @@ fn ada() -> Commit {
     Commit::default().author("Ada", "ada@example.com")
 }
 
-fn who(name: &str, email: &str) -> Contributor {
-    Contributor {
-        name: name.to_string(),
-        email: email.to_string(),
-    }
-}
-
 /// The number of commits `range` covers.
-fn commits_in(repo: &Repo, range: &str) -> usize {
-    read(repo, Some(range)).len()
+fn commits_in(repo: &Repo, range: &str) -> u64 {
+    read(repo, Some(range)).stats.total().commits
 }
 
 #[test]
@@ -37,22 +30,35 @@ fn counts_lines_and_review_trailers() {
     b.commit(ada().parent(first).file("a.txt", "line1\nline2\nline3\n"));
     let (_dir, repo) = b.open();
 
-    let commits = repo.read(Some("HEAD"), |_| true, true).unwrap();
+    let commits = repo
+        .read(&Query {
+            range: Some("HEAD"),
+            email: true,
+            reviews: true,
+            ..Query::default()
+        })
+        .unwrap();
 
-    // The root adds 2 lines and the follow-up 1. Reviewers come one list per commit, newest first.
+    // The root adds 2 lines and the follow-up 1.
     let want = DiffStat {
         insertions: 3,
         deletions: 0,
         files: 2,
     };
-    assert_eq!(sum(&commits.kept), (2, want), "{commits:#?}");
-    let rev = who("Rev Iewer", "rev@example.com");
-    assert_eq!(commits.reviewers, Some(vec![vec![], vec![rev]]));
+    assert_eq!(sum(&commits), (2, want), "{commits:#?}");
+    let reviews = commits.reviews.as_ref().unwrap();
+    assert_eq!(reviews.len(), 1, "{reviews:#?}");
+    assert_eq!(reviews.get("Rev Iewer <rev@example.com>"), Some(1));
     // A root commit of a full repository is not a shallow boundary.
     assert!(!commits.reached_shallow_boundary);
     // Not asked for, Reviewers are absent rather than empty.
-    let unread = repo.read(Some("HEAD"), |_| true, false).unwrap();
-    assert_eq!(unread.reviewers, None);
+    let unread = repo
+        .read(&Query {
+            range: Some("HEAD"),
+            ..Query::default()
+        })
+        .unwrap();
+    assert_eq!(unread.reviews, None);
 }
 
 /// A base commit and the branches `main` and `feature`, one commit each, growing from it.
@@ -271,7 +277,14 @@ fn the_walk_reports_reaching_the_shallow_boundary() {
     b.shallow(&[boundary]);
     let (_dir, repo) = b.open();
     let reached = |range: &str, keep: bool| {
-        let commits = repo.read(Some(range), |_| keep, false).unwrap();
+        let reject_all = |_: &str, _: &str| false;
+        let commits = repo
+            .read(&Query {
+                range: Some(range),
+                author: (!keep).then_some(&reject_all as AuthorMatcher<'_>),
+                ..Query::default()
+            })
+            .unwrap();
         commits.reached_shallow_boundary
     };
 
@@ -280,7 +293,12 @@ fn the_walk_reports_reaching_the_shallow_boundary() {
     assert!(!reached("HEAD^2", true), "the range misses the boundary");
 
     // A revision past the boundary does not resolve, and the error says why.
-    let err = repo.read(Some("HEAD~5"), |_| true, false).unwrap_err();
+    let err = repo
+        .read(&Query {
+            range: Some("HEAD~5"),
+            ..Query::default()
+        })
+        .unwrap_err();
     assert!(matches!(err, git_stats::Error::ShallowClone(_)), "{err:?}");
 }
 
@@ -375,28 +393,25 @@ fn file_and_submodule_swaps_count_like_git_numstat() {
     let c3 = b.commit(ada().parent(c2).file("x", "a\nb\n"));
     let c4 = b.commit(ada().parent(c3).gitlink("x", sha));
     let c5 = b.commit(ada().parent(c4).file("x", binary));
-    b.commit(ada().parent(c5).gitlink("x", sha));
+    let c6 = b.commit(ada().parent(c5).gitlink("x", sha));
     let (_dir, repo) = b.open();
-    let diffs: Vec<DiffStat> = read(&repo, Some("HEAD"))
-        .into_iter()
-        .map(|(_, diff)| diff)
-        .collect();
 
-    // Newest first, as `git log --numstat` prints them.
     let one_file = |insertions, deletions| DiffStat {
         insertions,
         deletions,
         files: 1,
     };
-    let want = [
-        one_file(0, 0),
-        one_file(0, 0),
-        one_file(1, 2),
-        one_file(2, 1),
-        one_file(1, 3),
-        one_file(3, 0),
+    let ranges = [
+        (c1.to_string(), one_file(3, 0)),
+        (format!("{c1}..{c2}"), one_file(1, 3)),
+        (format!("{c2}..{c3}"), one_file(2, 1)),
+        (format!("{c3}..{c4}"), one_file(1, 2)),
+        (format!("{c4}..{c5}"), one_file(0, 0)),
+        (format!("{c5}..{c6}"), one_file(0, 0)),
     ];
-    assert_eq!(diffs, want);
+    for (range, want) in ranges {
+        assert_eq!(sum(&read(&repo, Some(&range))), (1, want), "range {range}");
+    }
 }
 
 /// A directory is not a file. When a file replaces a directory, or the reverse, git counts the
@@ -406,33 +421,40 @@ fn directories_swapped_with_files_count_only_the_files() {
     let mut b = RepoBuilder::new();
     let c1 = b.commit(ada().file("dir/x", "1\n2\n"));
     let c2 = b.commit(ada().parent(c1).file("dir", "a\n"));
-    b.commit(ada().parent(c2).file("dir/y", "1\n2\n3\n"));
+    let c3 = b.commit(ada().parent(c2).file("dir/y", "1\n2\n3\n"));
     let (_dir, repo) = b.open();
-    let diffs: Vec<DiffStat> = read(&repo, Some("HEAD"))
-        .into_iter()
-        .map(|(_, diff)| diff)
-        .collect();
 
-    // git log --numstat, newest first: `0 1 dir` and `3 0 dir/y`; `1 0 dir` and `0 2 dir/x`;
-    // `2 0 dir/x`.
-    let want = [
-        DiffStat {
-            insertions: 3,
-            deletions: 1,
-            files: 2,
-        },
-        DiffStat {
-            insertions: 1,
-            deletions: 2,
-            files: 2,
-        },
-        DiffStat {
-            insertions: 2,
-            deletions: 0,
-            files: 1,
-        },
+    // git log --numstat per commit: `2 0 dir/x`; `1 0 dir` and `0 2 dir/x`; `0 1 dir` and `3 0
+    // dir/y`.
+    let ranges = [
+        (
+            c1.to_string(),
+            DiffStat {
+                insertions: 2,
+                deletions: 0,
+                files: 1,
+            },
+        ),
+        (
+            format!("{c1}..{c2}"),
+            DiffStat {
+                insertions: 1,
+                deletions: 2,
+                files: 2,
+            },
+        ),
+        (
+            format!("{c2}..{c3}"),
+            DiffStat {
+                insertions: 3,
+                deletions: 1,
+                files: 2,
+            },
+        ),
     ];
-    assert_eq!(diffs, want);
+    for (range, want) in ranges {
+        assert_eq!(sum(&read(&repo, Some(&range))), (1, want), "range {range}");
+    }
 }
 
 /// Files with the same contents can have different attributes. Each counts by its own path's
@@ -490,7 +512,12 @@ fn a_missing_file_fails_naming_the_commit_and_path() {
     let commit = b.commit(ada().parent(base).file_id("a.txt", missing_blob()));
     let (_dir, repo) = b.open();
 
-    let err = repo.read(Some("HEAD"), |_| true, false).unwrap_err();
+    let err = repo
+        .read(&Query {
+            range: Some("HEAD"),
+            ..Query::default()
+        })
+        .unwrap_err();
     let commit = commit.to_string();
     assert!(
         matches!(&err, git_stats::Error::ReadBlob { commit: c, path, .. }
@@ -508,47 +535,58 @@ fn empty_tree_commits_diff_when_empty_tree_is_absent_from_odb() {
     let cleared = b.commit(ada().parent(added));
     // Keep a non-empty HEAD tree for `.gitattributes` setup while removing the loose empty tree
     // object referenced by both `empty_root` and `cleared`.
-    b.commit(ada().parent(cleared).file("b.txt", "two\n"));
+    let restored = b.commit(ada().parent(cleared).file("b.txt", "two\n"));
     b.remove_tree(empty_root);
     let (_dir, repo) = b.open();
 
-    let diffs: Vec<DiffStat> = read(&repo, Some("HEAD"))
-        .into_iter()
-        .map(|(_, diff)| diff)
-        .collect();
-    let want = [
-        DiffStat {
-            insertions: 1,
-            deletions: 0,
-            files: 1,
-        },
-        DiffStat {
-            insertions: 0,
-            deletions: 1,
-            files: 1,
-        },
-        DiffStat {
-            insertions: 1,
-            deletions: 0,
-            files: 1,
-        },
-        DiffStat::default(),
+    let ranges = [
+        (empty_root.to_string(), DiffStat::default()),
+        (
+            format!("{empty_root}..{added}"),
+            DiffStat {
+                insertions: 1,
+                deletions: 0,
+                files: 1,
+            },
+        ),
+        (
+            format!("{added}..{cleared}"),
+            DiffStat {
+                insertions: 0,
+                deletions: 1,
+                files: 1,
+            },
+        ),
+        (
+            format!("{cleared}..{restored}"),
+            DiffStat {
+                insertions: 1,
+                deletions: 0,
+                files: 1,
+            },
+        ),
     ];
-    assert_eq!(diffs, want);
+    for (range, want) in ranges {
+        assert_eq!(sum(&read(&repo, Some(&range))), (1, want), "range {range}");
+    }
 }
 
-/// Multi-chunk parallel diffing preserves walk order and exact per-commit numstats across histories
-/// larger than a single worker chunk.
+/// Multi-chunk parallel diffing folds exact per-Author numstats across histories larger than a
+/// single worker chunk.
 #[test]
-fn multi_chunk_history_preserves_walk_order_and_numstats() {
+fn multi_chunk_history_folds_exact_per_author_numstats() {
     let mut b = RepoBuilder::new();
     let count = 150usize;
+    let authors = ["Ada", "Bob", "Carol", "Don", "Eve"];
     let mut parent = None;
-    let mut expected_newest_first = Vec::with_capacity(count);
+    let mut expected = std::collections::BTreeMap::<String, Counts>::new();
     for i in 0..count {
         let lines = (i % 5) + 1;
         let content = "line\n".repeat(lines);
-        let mut commit = ada().file("f.txt", content);
+        let name = authors[i % authors.len()];
+        let mut commit = Commit::default()
+            .author(name, &format!("{name}@example.com"))
+            .file("f.txt", content);
         if let Some(p) = parent {
             commit = commit.parent(p);
         }
@@ -559,20 +597,24 @@ fn multi_chunk_history_preserves_walk_order_and_numstats() {
         } else {
             (0, (prev_lines - lines) as u64)
         };
-        expected_newest_first.push(DiffStat {
-            insertions,
-            deletions,
-            files: 1,
-        });
+        expected
+            .entry(name.to_string())
+            .or_default()
+            .add_commit(DiffStat {
+                insertions,
+                deletions,
+                files: 1,
+            });
     }
-    expected_newest_first.reverse();
     let (_dir, repo) = b.open();
 
-    let diffs: Vec<DiffStat> = read(&repo, Some("HEAD"))
-        .into_iter()
-        .map(|(_, diff)| diff)
+    let commits = read(&repo, Some("HEAD"));
+    let actual: std::collections::BTreeMap<String, Counts> = commits
+        .stats
+        .iter()
+        .map(|(k, c)| (k.to_string(), c))
         .collect();
-    assert_eq!(diffs, expected_newest_first);
+    assert_eq!(actual, expected);
 }
 
 /// A commit whose tree the repository lacks fails the read, naming that commit rather than only
@@ -588,7 +630,12 @@ fn a_missing_tree_fails_naming_the_commit() {
     let (_dir, repo) = b.open();
 
     let broken = broken.to_string();
-    let err = repo.read(Some(&broken), |_| true, false).unwrap_err();
+    let err = repo
+        .read(&Query {
+            range: Some(&broken),
+            ..Query::default()
+        })
+        .unwrap_err();
     assert!(
         matches!(&err, git_stats::Error::ReadCommit { id, .. } if *id == broken),
         "{err:?}"
@@ -606,7 +653,11 @@ fn a_partial_clone_names_itself_when_objects_are_missing() {
         let base = b.commit(ada().file("a.txt", "1\n2\n3\n"));
         b.commit(second.parent(base));
         let (_dir, repo) = b.open();
-        repo.read(Some("HEAD"), |_| true, false).unwrap_err()
+        repo.read(&Query {
+            range: Some("HEAD"),
+            ..Query::default()
+        })
+        .unwrap_err()
     };
     let promisor = ("remote.origin.promisor", "true");
     let modified = partial_clone_error(promisor, ada().file_id("a.txt", missing_blob()));
@@ -740,7 +791,12 @@ fn a_null_object_id_fails_like_git() {
     );
     let (_dir, repo) = b.open();
 
-    let err = repo.read(Some("HEAD"), |_| true, false).unwrap_err();
+    let err = repo
+        .read(&Query {
+            range: Some("HEAD"),
+            ..Query::default()
+        })
+        .unwrap_err();
     assert!(
         matches!(&err, git_stats::Error::ReadBlob { path, .. } if path == "z.txt"),
         "{err:?}"
@@ -754,7 +810,10 @@ fn a_null_object_id_fails_like_git() {
     let (_dir, repo) = b.open();
 
     let err = repo
-        .read(Some("HEAD~1..HEAD"), |_| true, false)
+        .read(&Query {
+            range: Some("HEAD~1..HEAD"),
+            ..Query::default()
+        })
         .unwrap_err();
     assert!(
         matches!(&err, git_stats::Error::ReadBlob { path, .. } if path == "z.txt"),
@@ -795,22 +854,47 @@ fn mailmapped() -> (TempDir, Repo) {
 #[test]
 fn mailmap_folds_author_identities() {
     let (_dir, repo) = mailmapped();
-    let authors: Vec<Contributor> = read(&repo, Some("HEAD"))
-        .into_iter()
-        .map(|(meta, _)| meta.author)
-        .collect();
+    let commits = repo
+        .read(&Query {
+            range: Some("HEAD"),
+            email: true,
+            ..Query::default()
+        })
+        .unwrap();
 
-    // Newest first. The old identity must not leak, and the unmapped Author passes through.
-    let new = who("New Name", "new@example.com");
-    let other = who("Other", "other@example.com");
-    assert_eq!(authors, [other, new.clone(), new]);
+    // The old identity must not leak, and the unmapped Author passes through.
+    assert_eq!(commits.stats.len(), 2, "{commits:#?}");
+    assert_eq!(
+        commits
+            .stats
+            .get("New Name <new@example.com>")
+            .unwrap()
+            .commits,
+        2
+    );
+    assert_eq!(
+        commits
+            .stats
+            .get("Other <other@example.com>")
+            .unwrap()
+            .commits,
+        1
+    );
 }
 
 #[test]
 fn mailmap_folds_reviewer_identities() {
     let (_dir, repo) = mailmapped();
-    let commits = repo.read(Some("HEAD"), |_| true, true).unwrap();
+    let commits = repo
+        .read(&Query {
+            range: Some("HEAD"),
+            email: true,
+            reviews: true,
+            ..Query::default()
+        })
+        .unwrap();
 
-    let reviewers = commits.reviewers.unwrap().concat();
-    assert_eq!(reviewers, [who("New Name", "new@example.com")]);
+    let reviews = commits.reviews.unwrap();
+    assert_eq!(reviews.len(), 1, "{reviews:#?}");
+    assert_eq!(reviews.get("New Name <new@example.com>"), Some(1));
 }
