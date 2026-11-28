@@ -5,7 +5,6 @@ edition = "2024"
 authors = ["Luke Hsiao <luke@hsiao.dev>"]
 description = "A tool for getting aggregated commit stats"
 repository = "https://github.com/lukehsiao/git-stats"
-homepage = "https://github.com/lukehsiao/git-stats"
 license = "BlueOak-1.0.0"
 keywords = ["git", "stats"]
 categories = ["command-line-utilities"]
@@ -31,9 +30,9 @@ codegen-units = 1
 panic = "abort"
 
 [dependencies]
-anyhow = "1.0.104"
-clap = { version = "4.6.7", features = ["wrap_help", "derive"] }
-gix = { version = "0.90.0", default-features = false, features = [
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["wrap_help", "derive"] }
+gix = { version = "0.91.0", default-features = false, features = [
     "revision",
     "blob-diff",
     "mailmap",
@@ -42,11 +41,11 @@ gix = { version = "0.90.0", default-features = false, features = [
     "sha1",
 ] }
 rayon = "1.12.0"
-regex = "1.13.1"
+regex = "1.13.2"
 thiserror = "2.0.21"
-unicode-width = "0.2.2"
+unicode-width = "0.2.3"
 yansi = { version = "1.0.1", features = ["detect-tty", "detect-env"] }
 
 [dev-dependencies]
-hegeltest = "0.50.3"
+hegeltest = "0.54.2"
 tempfile = "3.27.0"

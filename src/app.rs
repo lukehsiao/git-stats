@@ -2,7 +2,7 @@
 //! the repository with those filters, and builds the tables. It returns the report as data;
 //! rendering it is the caller's choice.
 
-use gix::date::Zoned;
+use gix::date::ZonedDateTime;
 
 use crate::cli::Cli;
 use crate::error::Result;
@@ -17,7 +17,7 @@ use crate::repo::Repo;
 ///
 /// Returns an error if the revision range cannot be resolved, a date or author pattern is invalid,
 /// or a commit's diff cannot be read.
-pub fn run(repo: &Repo, cli: &Cli, now: &Zoned) -> Result<Report> {
+pub fn run(repo: &Repo, cli: &Cli, now: &ZonedDateTime) -> Result<Report> {
     // Validate the filters first. They are cheap to compile, and a typo'd pattern or date should
     // error immediately, not after a walk that can take minutes on a large history.
     let filter = CommitFilter::new(&cli.author, cli.since.as_deref(), cli.until.as_deref(), now)?;

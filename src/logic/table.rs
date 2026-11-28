@@ -180,7 +180,7 @@ pub fn reviews_table(reviewers: &[Vec<Contributor>], email: bool) -> Vec<Review>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hegel::generators::{self, Generator};
+    use hegel::generators::{self, PrintableGenerator};
     use std::cmp::Ordering;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -218,8 +218,7 @@ mod tests {
         let n = tc.draw(generators::integers::<usize>().max_value(200));
         let mut commits = Vec::with_capacity(n);
         for _ in 0..n {
-            let (name, email) =
-                AUTHORS[tc.draw(generators::integers::<usize>().max_value(AUTHORS.len() - 1))];
+            let (name, email) = tc.draw(generators::sampled_from(AUTHORS.as_slice()));
             let diff = DiffStat {
                 insertions: u64::from(tc.draw(generators::integers::<u32>())),
                 deletions: u64::from(tc.draw(generators::integers::<u32>())),
@@ -230,8 +229,8 @@ mod tests {
         commits
     }
 
-    fn any_column() -> impl Generator<Column> {
-        generators::sampled_from(Column::all().to_vec())
+    fn any_column() -> impl PrintableGenerator<Column> {
+        generators::sampled_from(Column::all())
     }
 
     fn signed(n: u64) -> i64 {
@@ -247,9 +246,9 @@ mod tests {
     /// the sort.
     #[hegel::test]
     fn rows_match_independent_per_author_sums(tc: hegel::TestCase) {
-        let commits = tc.draw(commit_list().print_as_debug());
+        let commits = tc.draw(commit_list());
         let email = tc.draw(generators::booleans());
-        let by = tc.draw(any_column().print_as_debug());
+        let by = tc.draw(any_column());
         let reverse = tc.draw(generators::booleans());
         let mut expected: BTreeMap<String, Counts> = BTreeMap::new();
         for (meta, diff) in &commits {
@@ -269,7 +268,7 @@ mod tests {
 
     #[hegel::test]
     fn total_matches_independent_sums(tc: hegel::TestCase) {
-        let commits = tc.draw(commit_list().print_as_debug());
+        let commits = tc.draw(commit_list());
         let Some(table) = stats_table(&commits, false, Column::Commits, false) else {
             assert_eq!(commits, []);
             return;
@@ -306,8 +305,8 @@ mod tests {
     /// is strict, so it cannot depend on the order in which git or jj walks the commits.
     #[hegel::test]
     fn rows_follow_the_column_then_the_name(tc: hegel::TestCase) {
-        let commits = tc.draw(commit_list().print_as_debug());
-        let by = tc.draw(any_column().print_as_debug());
+        let commits = tc.draw(commit_list());
+        let by = tc.draw(any_column());
         let reverse = tc.draw(generators::booleans());
         let table = stats_table(&commits, false, by, reverse);
         let rows = table.as_ref().map_or(&[][..], StatsTable::rows);
@@ -366,14 +365,12 @@ mod tests {
         let n = tc.draw(generators::integers::<usize>().max_value(20));
         let mut commits = Vec::with_capacity(n);
         for _ in 0..n {
-            let picks = tc.draw(
-                generators::vecs(generators::integers::<usize>().max_value(REVIEWERS.len() - 1))
-                    .max_size(3),
-            );
+            let picks = tc
+                .draw(generators::vecs(generators::sampled_from(REVIEWERS.as_slice())).max_size(3));
             commits.push(
                 picks
                     .into_iter()
-                    .map(|i| who(REVIEWERS[i].0, REVIEWERS[i].1))
+                    .map(|(name, email)| who(name, email))
                     .collect(),
             );
         }
@@ -383,7 +380,7 @@ mod tests {
     /// Each Reviewer's count is the number of commits that name them at least once.
     #[hegel::test]
     fn reviews_count_each_commit_once(tc: hegel::TestCase) {
-        let commits = tc.draw(reviewed_commits().print_as_debug());
+        let commits = tc.draw(reviewed_commits());
         let email = tc.draw(generators::booleans());
         let mut expected: BTreeMap<String, u64> = BTreeMap::new();
         for reviewers in &commits {
@@ -403,7 +400,7 @@ mod tests {
     /// cannot depend on the order in which git or jj walks the commits.
     #[hegel::test]
     fn reviews_sort_by_count_then_name(tc: hegel::TestCase) {
-        let commits = tc.draw(reviewed_commits().print_as_debug());
+        let commits = tc.draw(reviewed_commits());
         let email = tc.draw(generators::booleans());
         for w in reviews_table(&commits, email).windows(2) {
             let (a, b) = (&w[0], &w[1]);

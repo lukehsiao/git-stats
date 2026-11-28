@@ -168,9 +168,9 @@ mod tests {
     /// Any `Name <email>` splits back into its parts, whatever follows the `>`.
     #[hegel::test]
     fn split_ident_recovers_name_and_email(tc: hegel::TestCase) {
-        let name = tc.draw(generators::from_regex(r"([^<\s]([^<]*[^<\s])?)?").fullmatch(true));
-        let email = tc.draw(generators::from_regex(r"[^>]*").fullmatch(true));
-        let gap = tc.draw(generators::from_regex(r"[ \t]*").fullmatch(true));
+        let name = tc.draw(generators::from_regex(r"([^<\s]([^<]*[^<\s])?)?"));
+        let email = tc.draw(generators::from_regex(r"[^>]*"));
+        let gap = tc.draw(generators::from_regex(r"[ \t]*"));
         let tail = tc.draw(generators::text());
         let value = format!("{name}{gap}<{email}>{tail}");
         assert_eq!(split_ident(&value), Some((name.as_str(), email.as_str())));

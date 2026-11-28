@@ -1,4 +1,4 @@
-use gix::date::Zoned;
+use gix::date::ZonedDateTime;
 use regex::Regex;
 
 use crate::error::{Error, Result};
@@ -26,7 +26,7 @@ impl CommitFilter {
         authors: &[String],
         since: Option<&str>,
         until: Option<&str>,
-        now: &Zoned,
+        now: &ZonedDateTime,
     ) -> Result<Self> {
         let since = since.map(|s| parse_date(s, now)).transpose()?;
         let until = until.map(|u| parse_date(u, now)).transpose()?;
@@ -55,7 +55,7 @@ impl CommitFilter {
 }
 
 /// Parse a `--since`/`--until` date into seconds since the Unix epoch.
-fn parse_date(input: &str, now: &Zoned) -> Result<i64> {
+fn parse_date(input: &str, now: &ZonedDateTime) -> Result<i64> {
     gix::date::parse(input, Some(now.clone()))
         .map(|time| time.seconds)
         .map_err(|e| Error::InvalidDate {
@@ -68,11 +68,11 @@ fn parse_date(input: &str, now: &Zoned) -> Result<i64> {
 mod tests {
     use super::*;
     use crate::model::Contributor;
-    use hegel::generators::{self, Generator};
+    use hegel::generators;
 
     /// An arbitrary but fixed `now`. Its odd offset makes a test that depends on the time zone by
     /// accident stand out.
-    fn now() -> Zoned {
+    fn now() -> ZonedDateTime {
         "2001-02-03T04:05:06+05:45[+05:45]".parse().unwrap()
     }
 
@@ -80,12 +80,8 @@ mod tests {
     /// so the `^a` pattern keeps a mix.
     #[hegel::composite]
     fn commit_meta(tc: &hegel::TestCase) -> CommitMeta {
-        let name = tc.draw(generators::sampled_from(vec![
-            "ada lovelace",
-            "amy pond",
-            "bob ross",
-            "carol kane",
-        ]));
+        const NAMES: [&str; 4] = ["ada lovelace", "amy pond", "bob ross", "carol kane"];
+        let name = tc.draw(generators::sampled_from(NAMES.as_slice()));
         CommitMeta {
             author: Contributor {
                 name: name.to_string(),
@@ -108,7 +104,7 @@ mod tests {
     /// A commit is kept exactly when its committer time lies in `[since, until]`.
     #[hegel::test]
     fn date_window_membership(tc: hegel::TestCase) {
-        let meta = tc.draw(commit_meta().print_as_debug());
+        let meta = tc.draw(commit_meta());
         let since = tc.draw(generators::optional(generators::integers::<i64>()));
         let until = tc.draw(generators::optional(generators::integers::<i64>()));
         let want = since.is_none_or(|s| meta.time_seconds >= s)
@@ -133,7 +129,7 @@ mod tests {
     /// one of them.
     #[hegel::test]
     fn author_filter_matches_any_pattern_against_the_ident(tc: hegel::TestCase) {
-        let meta = tc.draw(commit_meta().print_as_debug());
+        let meta = tc.draw(commit_meta());
         let patterns = ["^a".to_string(), "ross@".to_string()];
         let filter = CommitFilter::new(&patterns, None, None, &now()).unwrap();
         let name = meta.author.name.as_str();

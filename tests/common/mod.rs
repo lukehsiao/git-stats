@@ -23,7 +23,7 @@ use git_stats::repo::{Repo, Vcs};
 
 /// An arbitrary but fixed `now` for relative dates. Its odd offset makes a test that depends on the
 /// time zone by accident stand out.
-fn now() -> gix::date::Zoned {
+fn now() -> gix::date::ZonedDateTime {
     "2001-02-03T04:05:06+05:45[+05:45]".parse().unwrap()
 }
 

@@ -11,7 +11,7 @@ pub struct Cli {
     #[arg(name = "revision-range")]
     /// Show only commits in the specified revision range [default: HEAD, or ::@ with jj]
     ///
-    /// When no <revision-range> is specified, it defaults to HEAD (i.e. the whole history leading
+    /// When no `<revision-range>` is specified, it defaults to HEAD (i.e. the whole history leading
     /// to the current commit). origin..HEAD specifies all the commits reachable from the current
     /// commit (i.e. HEAD), but not from origin. For a complete list of ways to spell
     /// [revision-range], see the "Specifying Ranges" section of gitrevisions(7).
@@ -37,7 +37,7 @@ pub struct Cli {
     /// Limit the commits output to ones with author header lines that match the specified pattern
     /// (regular expression).
     ///
-    /// With more than one --author=<pattern>, commits whose author matches any of the given
+    /// With more than one `--author=<pattern>`, commits whose author matches any of the given
     /// patterns are chosen.
     #[arg(short, long)]
     pub(crate) author: Vec<String>,

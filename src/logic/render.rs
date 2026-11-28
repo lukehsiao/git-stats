@@ -178,7 +178,7 @@ mod tests {
     use super::*;
     use crate::logic::table::stats_table;
     use crate::model::{CommitMeta, Contributor, DiffStat};
-    use hegel::generators::{self, Generator};
+    use hegel::generators;
 
     /// Turn yansi's styling on or off until the guard drops. The switch is global, and `cargo
     /// test` runs tests on parallel threads, so each test holds this lock while it renders.
@@ -229,11 +229,11 @@ mod tests {
         let n = tc.draw(generators::integers::<usize>().min_value(1).max_value(20));
         let mut commits = Vec::with_capacity(n);
         for _ in 0..n {
-            let who = tc.draw(generators::integers::<usize>().max_value(NAMES.len() - 1));
+            let who = tc.draw(generators::sampled_from(NAMES.as_slice()));
             let files = tc.draw(generators::integers::<u64>());
             let insertions = tc.draw(generators::integers::<u64>());
             let deletions = tc.draw(generators::integers::<u64>());
-            commits.push((NAMES[who], diff(files, insertions, deletions)));
+            commits.push((who, diff(files, insertions, deletions)));
         }
         table_of(&commits).unwrap()
     }
@@ -243,7 +243,7 @@ mod tests {
     #[hegel::test]
     fn every_stats_line_is_equally_wide(tc: hegel::TestCase) {
         let _plain = styling(false);
-        let out = render_stats(&tc.draw(any_stats_table().print_as_debug()));
+        let out = render_stats(&tc.draw(any_stats_table()));
         let widths: Vec<usize> = out.lines().map(UnicodeWidthStr::width).collect();
         assert!(
             widths.windows(2).all(|w| w[0] == w[1]),
@@ -254,7 +254,7 @@ mod tests {
     #[hegel::test]
     fn stats_lines_never_end_in_whitespace(tc: hegel::TestCase) {
         let _plain = styling(false);
-        let out = render_stats(&tc.draw(any_stats_table().print_as_debug()));
+        let out = render_stats(&tc.draw(any_stats_table()));
         for line in out.lines() {
             assert_eq!(line.trim_end(), line, "trailing space in:\n{out}");
         }
@@ -325,7 +325,7 @@ mod tests {
     fn report_framing_is_stable(tc: hegel::TestCase) {
         let _plain = styling(false);
         let stats = if tc.draw(generators::booleans()) {
-            Some(tc.draw(any_stats_table().print_as_debug()))
+            Some(tc.draw(any_stats_table()))
         } else {
             None
         };

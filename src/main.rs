@@ -11,7 +11,7 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let repo = Repo::open(".", cli.vcs)?;
-    let report = app::run(&repo, &cli, &gix::date::Zoned::now())?;
+    let report = app::run(&repo, &cli, &gix::date::ZonedDateTime::now())?;
     if report.reached_shallow_boundary {
         eprintln!(
             "warning: this is a shallow clone; commits beyond the shallow boundary are not counted"

@@ -257,25 +257,25 @@ fn file_lines(
     old: Side<'_>,
     new: Side<'_>,
 ) -> Result<Option<(u64, u64)>> {
-    let Some((kind, id, path)) = new.or(old) else {
+    let Some((fallback_kind, _, fallback_path)) = new.or(old) else {
         unreachable!("the caller passes at least one file");
     };
-    // gix reads a null ID as an empty file, which stands in for a missing side: in an addition, a
-    // deletion, or opposite a submodule.
-    let empty = (kind, id.kind().null(), path);
     for (side, resource) in [
         (old, ResourceKind::OldOrSource),
         (new, ResourceKind::NewOrDestination),
     ] {
-        let (kind, id, path) = side.unwrap_or(empty);
+        let (kind, id, path) = match side {
+            Some((kind, id, path)) => (kind, Some(id), path),
+            None => (fallback_kind, None, fallback_path),
+        };
         let read_blob = |source| Error::ReadBlob {
             commit: commit.to_string(),
             path: path.to_string(),
             source,
         };
-        // A tree entry with a null ID is corrupt. git fails to read it, but gix would read it as an
-        // empty file.
-        if side.is_some() && id.is_null() {
+        // A tree entry with a null ID is corrupt. git fails to read it, but gix treats a null ID
+        // as a missing resource.
+        if id.is_some_and(|id| id.is_null()) {
             return Err(read_blob("the tree entry has a null object ID".into()));
         }
         cache
@@ -284,13 +284,11 @@ fn file_lines(
     }
     let prep = cache.prepare_diff().expect("both sides are set above");
     match prep.operation {
-        Operation::InternalDiff { algorithm } => {
-            // gix's own `interned_input` strips line endings, so `a` and `a\n` would compare
-            // equal. git compares lines with their endings, so the diff keeps them.
-            let input = gix::diff::blob::InternedInput::new(
-                prep.old.intern_source(),
-                prep.new.intern_source(),
-            );
+        Operation::InternalDiff { algorithm, change } => {
+            // `change.patch_input()` strips line endings, so `a` and `a\n` would compare equal.
+            // git compares lines with their endings, so tokenize the raw slices directly.
+            let (old, new) = change.patch_data();
+            let input = gix::diff::blob::InternedInput::new(old, new);
             let diff = gix::diff::blob::Diff::compute(algorithm, &input);
             Ok(Some((
                 u64::from(diff.count_additions()),
@@ -298,6 +296,9 @@ fn file_lines(
             )))
         }
         Operation::SourceOrDestinationIsBinary => Ok(None),
+        Operation::NeitherExists => {
+            unreachable!("the caller passes at least one file")
+        }
         Operation::ExternalCommand { .. } => {
             unreachable!("the count cache turns external diffs off")
         }

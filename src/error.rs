@@ -2,8 +2,6 @@
 //! this in `anyhow`, following the convention that libraries use `thiserror` and only binaries
 //! reach for `anyhow`.
 
-use thiserror::Error;
-
 /// Boxed source error. gix surfaces a distinct concrete error type per operation, so boxing
 /// preserves the source chain without this enum having to enumerate (and track, across gix
 /// versions) every one of them.
@@ -13,7 +11,7 @@ pub(crate) type Source = Box<dyn std::error::Error + Send + Sync + 'static>;
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Anything that can go wrong while gathering git statistics.
-#[derive(Debug, Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// No git repository could be discovered from the given path.
     #[error("could not open a git repository")]
