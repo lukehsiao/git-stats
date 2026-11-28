@@ -170,9 +170,8 @@ mod tests {
 
     fn fold_stats(commits: &[(Contributor, DiffStat)], email: bool) -> StatsAccumulator {
         let mut acc = StatsAccumulator::new();
-        let mut scratch = String::new();
         for (author, diff) in commits {
-            acc.add_with_scratch(&author.name, &author.email, email, *diff, &mut scratch);
+            acc.add(&author.name, &author.email, email, *diff);
         }
         acc
     }

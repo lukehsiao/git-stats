@@ -179,20 +179,7 @@ impl StatsAccumulator {
     /// `include_email`.
     pub fn add(&mut self, name: &str, email: &str, include_email: bool, diff: DiffStat) {
         let mut scratch = String::new();
-        self.add_with_scratch(name, email, include_email, diff, &mut scratch);
-    }
-
-    /// Fold one commit's numstat for `(name, email)`, reusing `scratch` so repeated Contributor
-    /// keys allocate no heap memory.
-    pub fn add_with_scratch(
-        &mut self,
-        name: &str,
-        email: &str,
-        include_email: bool,
-        diff: DiffStat,
-        scratch: &mut String,
-    ) {
-        let key = Contributor::key_str(name, email, include_email, scratch);
+        let key = Contributor::key_str(name, email, include_email, &mut scratch);
         if let Some(counts) = self.by_key.get_mut(key) {
             counts.add_commit(diff);
         } else {
@@ -208,13 +195,6 @@ impl StatsAccumulator {
             existing.add_counts(counts);
         } else {
             self.by_key.insert(key, counts);
-        }
-    }
-
-    /// Merge `other` into `self` using saturating addition.
-    pub fn merge(&mut self, other: Self) {
-        for (key, counts) in other.by_key {
-            self.add_key_counts(key, counts);
         }
     }
 }
@@ -452,7 +432,7 @@ mod tests {
     }
 
     #[hegel::test]
-    fn stats_accumulator_folds_and_merges_with_scratch_equivalence(tc: hegel::TestCase) {
+    fn stats_accumulator_folds_by_contributor_key(tc: hegel::TestCase) {
         const AUTHORS: [(&str, &str); 6] = [
             ("Ada Lovelace", "ada@x"),
             ("Ada Lovelace", "lovelace@y"),
@@ -477,37 +457,25 @@ mod tests {
         let mut expected: std::collections::BTreeMap<String, Counts> =
             std::collections::BTreeMap::new();
         let mut via_add = StatsAccumulator::new();
-        let mut via_scratch = StatsAccumulator::new();
-        let mut scratch = String::new();
-        let mut left = StatsAccumulator::new();
-        let mut right = StatsAccumulator::new();
-        let split = tc.draw(hegel::generators::integers::<usize>().max_value(n));
+        let mut via_key_counts = StatsAccumulator::new();
 
-        for (i, &(name, email, diff)) in events.iter().enumerate() {
-            let entry = expected
-                .entry(who(name, email).key(include_email))
-                .or_default();
+        for &(name, email, diff) in &events {
+            let key = who(name, email).key(include_email);
+            let entry = expected.entry(key.clone()).or_default();
             entry.commits += 1;
             entry.files += diff.files;
             entry.insertions += diff.insertions;
             entry.deletions += diff.deletions;
 
             via_add.add(name, email, include_email, diff);
-            via_scratch.add_with_scratch(name, email, include_email, diff, &mut scratch);
-            if i < split {
-                left.add(name, email, include_email, diff);
-            } else {
-                right.add(name, email, include_email, diff);
-            }
+            let mut single = Counts::default();
+            single.add_commit(diff);
+            via_key_counts.add_key_counts(key, single);
         }
-        left.merge(right);
 
-        assert_eq!(via_scratch, via_add);
-        assert_eq!(left, via_add);
-        let actual: std::collections::BTreeMap<String, Counts> = via_scratch
-            .iter()
-            .map(|(k, c)| (k.to_string(), c))
-            .collect();
+        assert_eq!(via_key_counts, via_add);
+        let actual: std::collections::BTreeMap<String, Counts> =
+            via_add.iter().map(|(k, c)| (k.to_string(), c)).collect();
         assert_eq!(actual, expected);
     }
 
@@ -527,7 +495,6 @@ mod tests {
         );
         let mut diffs = Vec::with_capacity(n);
         let mut acc = StatsAccumulator::new();
-        let mut scratch = String::new();
         for _ in 0..n {
             let diff = DiffStat {
                 insertions: tc.draw(edge_or_any()),
@@ -535,7 +502,7 @@ mod tests {
                 files: tc.draw(edge_or_any()),
             };
             diffs.push(diff);
-            acc.add_with_scratch("Ada", "ada@x", false, diff, &mut scratch);
+            acc.add("Ada", "ada@x", false, diff);
         }
 
         let sat = |f: fn(&DiffStat) -> u64| -> u64 {

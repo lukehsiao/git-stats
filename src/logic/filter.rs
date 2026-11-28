@@ -67,13 +67,6 @@ impl CommitFilter {
         ident.push('>');
         authors.is_match(&ident)
     }
-
-    /// Whether a commit with Author `(name, email)` and committer timestamp `time_seconds` counts.
-    /// Evaluates the date window before formatting or matching the Author identity.
-    #[must_use]
-    pub fn keeps(&self, name: &str, email: &str, time_seconds: i64) -> bool {
-        self.dates.contains(time_seconds) && self.matches_author(name, email)
-    }
 }
 
 /// Parse a `--since`/`--until` date into seconds since the Unix epoch.
@@ -111,8 +104,8 @@ mod tests {
         )
     }
 
-    /// A commit is kept exactly when its committer time lies in `[since, until]`, and `dates()`
-    /// exposes the parsed `DateWindow`.
+    /// `dates()` exposes the parsed inclusive `[since, until]` window, and an empty author list
+    /// accepts every Author.
     #[hegel::test]
     fn date_window_membership(tc: hegel::TestCase) {
         let (name, email, time) = tc.draw(commit_fields());
@@ -123,12 +116,9 @@ mod tests {
         let until = until.map(|u| format!("@{u}"));
         let filter = CommitFilter::new(&[], since.as_deref(), until.as_deref(), &now()).unwrap();
         assert_eq!(filter.dates(), want_window);
+        assert_eq!(filter.dates().contains(time), want_window.contains(time));
         assert!(!filter.has_author_filter());
         assert!(filter.matches_author(&name, &email));
-        assert_eq!(
-            filter.keeps(&name, &email, time),
-            want_window.contains(time)
-        );
     }
 
     /// A relative date counts back from `now`, to the second.
@@ -137,12 +127,12 @@ mod tests {
         let now = now();
         let day_ago = now.timestamp().as_second() - 24 * 60 * 60;
         let filter = CommitFilter::new(&[], Some("1 day ago"), None, &now).unwrap();
-        assert!(filter.keeps("Ada", "ada@x", day_ago));
-        assert!(!filter.keeps("Ada", "ada@x", day_ago - 1));
+        assert!(filter.dates().contains(day_ago));
+        assert!(!filter.dates().contains(day_ago - 1));
     }
 
-    /// With several patterns, a commit is kept when its whole `Name <email>` identity matches any
-    /// one of them and its timestamp lies in the date window.
+    /// With several patterns, `matches_author` accepts a `Name <email>` identity when any pattern
+    /// matches, and `dates()` reflects the parsed bounds.
     #[hegel::test]
     fn author_filter_matches_any_pattern_against_the_ident(tc: hegel::TestCase) {
         let (name, email, time) = tc.draw(commit_fields());
@@ -162,7 +152,7 @@ mod tests {
         let date_want = DateWindow { since, until }.contains(time);
         assert!(filter.has_author_filter());
         assert_eq!(filter.matches_author(&name, &email), author_want);
-        assert_eq!(filter.keeps(&name, &email, time), date_want && author_want);
+        assert_eq!(filter.dates().contains(time), date_want);
     }
 
     #[test]

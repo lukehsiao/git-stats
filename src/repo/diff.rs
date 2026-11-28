@@ -1,7 +1,6 @@
 //! Numstat computation: gix diffs each commit's tree against its base, in parallel.
 
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use gix::bstr::{BStr, ByteSlice as _};
 use gix::diff::blob::platform::prepare_diff::Operation;
@@ -10,7 +9,10 @@ use gix::diff::tree_with_rewrites::ChangeRef;
 use gix::object::tree::EntryKind;
 use gix::objs::FindExt as _;
 
-use super::{DiffJob, WORKER_OBJECT_CACHE_BYTES, WORKER_PACK_CACHE_BYTES, configure_worker_caches};
+use super::{
+    DiffPlan, WORKER_OBJECT_CACHE_BYTES, WORKER_PACK_CACHE_BYTES, configure_worker_caches,
+    run_chunked_parallel,
+};
 use crate::error::{Error, Result, Source};
 use crate::model::{Counts, DiffStat};
 
@@ -30,70 +32,52 @@ pub(super) fn options(repo: &gix::Repository) -> Result<gix::diff::tree_with_rew
     })
 }
 
-/// Compute the numstat for every entry in `jobs` and fold directly into per-Author counts across
-/// rayon threads.
+/// Compute the numstat for every job in `plan` and fold directly into per-Contributor counts
+/// across rayon threads.
 ///
-/// Runs across the current rayon pool with at most one [`Worker`] and one per-Author count table
-/// per active thread, created lazily only when a thread claims a chunk. Workers claim contiguous
-/// walk-order chunks so adjacent commits reuse parent and child trees from each thread's object
-/// cache.
+/// Runs across the current rayon pool with at most one [`Worker`] and one count table per active
+/// thread, created lazily only when a thread claims a chunk. Workers claim contiguous walk-order
+/// chunks so adjacent commits reuse parent and child trees from each thread's object cache.
 pub(super) fn fold_all(
     repo: &gix::ThreadSafeRepository,
     cache: &gix::diff::blob::Platform,
     options: &gix::diff::tree_with_rewrites::Options,
-    jobs: &[DiffJob],
-    num_authors: usize,
+    plan: &DiffPlan,
 ) -> Result<Vec<Counts>> {
     // 64 commits per chunk keeps adjacent parent and child trees hot in each worker's cache.
-    // Targeting 4 chunks per thread keeps smaller histories balanced across cores.
     const MAX_CHUNK: usize = 64;
-    const CHUNKS_PER_THREAD: usize = 4;
 
+    let slot_count = plan.slot_count();
+    let jobs = plan.jobs();
     if jobs.is_empty() {
-        return Ok(vec![Counts::default(); num_authors]);
+        return Ok(vec![Counts::default(); slot_count]);
     }
-    let threads = rayon::current_num_threads().max(1);
-    let chunk_size = (jobs.len() / threads.saturating_mul(CHUNKS_PER_THREAD)).clamp(1, MAX_CHUNK);
 
-    let next = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-    let per_thread: Vec<Result<Option<Vec<Counts>>>> = rayon::broadcast(|_| {
-        let mut worker: Option<Worker> = None;
-        let mut counts: Option<Vec<Counts>> = None;
-        while !failed.load(Ordering::Relaxed) {
-            if next.load(Ordering::Relaxed) >= jobs.len() {
-                break;
-            }
-            let start = next.fetch_add(chunk_size, Ordering::Relaxed);
-            if start >= jobs.len() {
-                break;
-            }
-            let end = (start + chunk_size).min(jobs.len());
-            let worker =
-                worker.get_or_insert_with(|| Worker::new(repo.to_thread_local(), cache, options));
-            let counts = counts.get_or_insert_with(|| vec![Counts::default(); num_authors]);
-            for &job in &jobs[start..end] {
-                if failed.load(Ordering::Relaxed) {
-                    return Ok(None);
+    let per_thread = run_chunked_parallel(
+        jobs,
+        MAX_CHUNK,
+        || {
+            (
+                Worker::new(repo.to_thread_local(), cache, options),
+                vec![Counts::default(); slot_count],
+            )
+        },
+        |(worker, counts), _, chunk, cancel| {
+            for &job in chunk {
+                if cancel.is_cancelled() {
+                    return Ok(());
                 }
-                match worker.diff(job.id, job.tree, job.base_tree) {
-                    Ok(diff) => counts[job.author as usize].add_commit(diff),
-                    Err(err) => {
-                        failed.store(true, Ordering::Relaxed);
-                        return Err(err);
-                    }
-                }
+                let diff = worker.diff(job.id, job.tree, job.base_tree)?;
+                counts[job.contributor.as_usize()].add_commit(diff);
             }
-        }
-        Ok(counts)
-    });
+            Ok(())
+        },
+    )?;
 
-    let mut merged = vec![Counts::default(); num_authors];
-    for thread_counts in per_thread {
-        if let Some(part) = thread_counts? {
-            for (total, added) in merged.iter_mut().zip(part) {
-                total.add_counts(added);
-            }
+    let mut merged = vec![Counts::default(); slot_count];
+    for (_, part) in per_thread {
+        for (total, added) in merged.iter_mut().zip(part) {
+            total.add_counts(added);
         }
     }
     Ok(merged)
@@ -123,8 +107,8 @@ impl Worker {
     ) -> Self {
         configure_worker_caches(
             &mut repo,
-            WORKER_OBJECT_CACHE_BYTES,
-            WORKER_PACK_CACHE_BYTES,
+            Some(WORKER_OBJECT_CACHE_BYTES),
+            Some(WORKER_PACK_CACHE_BYTES),
         );
         let mut count_cache = cache.clone();
         // numstat counts lines with the internal diff, whatever diff driver the attributes name.
@@ -206,7 +190,10 @@ impl Worker {
             )?;
             Ok(())
         })();
-        walk_cache.clear_resource_cache_keep_allocation();
+        // Drop retained resource buffers at commit end so multi-megabyte blobs or large renames
+        // do not stay pinned in per-thread free lists for the rest of the run.
+        count_cache.clear_resource_cache();
+        walk_cache.clear_resource_cache();
         // Stopping the walk early can make gix report a cancellation, so the cause comes first.
         if let Some(e) = failure {
             return Err(e);
@@ -424,7 +411,13 @@ fn file_lines(
     }
 }
 
-/// Count insertions and deletions between two text blobs, reusing `diff_buf`.
+/// Maximum combined trimmed byte length that reuses a worker's persistent [`gix::diff::blob::Diff`]
+/// buffer. 256 KiB covers normal source files while diffing multi-megabyte lockfiles or schemas in
+/// a temporary buffer so per-thread state does not retain huge line tables.
+const MAX_RETAINED_DIFF_BYTES: usize = 256 * 1024;
+
+/// Count insertions and deletions between two text blobs, reusing `diff_buf` for normal-sized
+/// inputs.
 fn diff_bytes(
     diff_buf: &mut gix::diff::blob::Diff,
     algorithm: Algorithm,
@@ -455,15 +448,21 @@ fn diff_bytes(
         Algorithm::Myers | Algorithm::MyersMinimal => (old, new),
     };
     let input = gix::diff::blob::InternedInput::new(diff_old, diff_new);
-    diff_buf.compute_with(
+    let mut temp_diff = gix::diff::blob::Diff::default();
+    let target = if diff_old.len().saturating_add(diff_new.len()) > MAX_RETAINED_DIFF_BYTES {
+        &mut temp_diff
+    } else {
+        diff_buf
+    };
+    target.compute_with(
         algorithm,
         &input.before,
         &input.after,
         input.interner.num_tokens(),
     );
     (
-        u64::from(diff_buf.count_additions()),
-        u64::from(diff_buf.count_removals()),
+        u64::from(target.count_additions()),
+        u64::from(target.count_removals()),
     )
 }
 
